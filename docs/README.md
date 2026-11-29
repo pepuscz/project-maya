@@ -5,7 +5,7 @@ Every page in this folder, by what you want to do. Back to the [README](../READM
 ## Start here
 
 - [SETUP.md](SETUP.md): what the first run does, starting again and updating, the setup's options, and the fix for each build failure.
-- [MODELS.md](MODELS.md): the four models, how the quants are named, and each one's files, drafters, pictures and options.
+- [MODELS.md](MODELS.md): the five models, how the quants are named, and each one's files, drafters, pictures and options.
 - [GLM53.md](GLM53.md): GLM-5.3 (744B): its files, setup, context and defaults.
 - [MEMORY.md](MEMORY.md): which model fits your PC - each model's recommended memory (VRAM + RAM together).
 - [WINDOWS.md](WINDOWS.md): installing and running Maya on Windows 10/11.
@@ -37,7 +37,6 @@ Every page in this folder, by what you want to do. Back to the [README](../READM
 How the engine works and how changes were measured. You do not need these to run Maya.
 
 - [GLM5-FLASH.md](GLM5-FLASH.md): the study of what it takes to run GLM-5.3-Flash on the engine, component by component.
-- [QUANT-PLAN.md](QUANT-PLAN.md): the plan for Maya's first GLM-5.3-Flash quants.
 - [GLM_MMQ_CORRECTNESS.md](GLM_MMQ_CORRECTNESS.md): the incoherent GLM prefill replies on Windows with CUDA 13.2.
 - [GLM-KDA-GRAPHS.md](GLM-KDA-GRAPHS.md): `MAYA_GLM_KDA_GRAPH=1`, experimental graph capture of GLM's recurrent layers.
 - [deepseek-prompt-format.md](deepseek-prompt-format.md): DeepSeek-V4.1's prompt encoding and the vendored `serve/ds41_encoding.py`.
