@@ -1680,6 +1680,7 @@ struct Model::Impl {
     float *helper_hw = nullptr, *helper_part = nullptr;                    // [kWin * kPicks][n_ff], [..][dim]
     unsigned long long* helper_grp_ptr = nullptr;                          // [kWin * kPicks]
     int *helper_grp_start = nullptr, *helper_grp_ent = nullptr, *helper_n_groups = nullptr;
+    unsigned* helper_take_done = nullptr;         // (DS4_TAKE_WIDE) device [3]: helper_take_wide's blocks' hand-off
     std::vector<void*> helper_allocs;             // (its device memory: the pool, its scratch, the layers' tables)
     unsigned* helper_flags = nullptr;             // host-mapped: [kRing] took, [kRing] answered (the seq), then quit
     float* helper_res = nullptr;                  // host-mapped [kRing][kWin][dim]: a token's weighted sum of its picks
@@ -6208,6 +6209,16 @@ struct Model::Impl {
     // routing and advises only those - not, as before, every streamed expert of the layer from the files, picked or
     // not.  2x RX 7900 XTX + the 8060S helper, EXL3 2.68 bpw (~39 GB of experts read from a USB4 SSD, 3.8 GB/s): a
     // 513-token read copied ~630 of them (~7.4 GB) while the disk read 11-13 GB.  The same copies: the same answers
+    // DS4_TAKE_WIDE=1 (opt-in; unset / 0: as before): the helper takes each request with helper_take_wide - the
+    // tokens' rows copied by as many blocks as they need, 16 bytes a lane, not one block's volatile floats (the
+    // same bytes: the same answers).  319a's traces: ~41 us from the lead's publish to the helper's take at 6 rows
+    static bool take_wide() {
+        static const bool on = [] {
+            const char* e = ds4_env("DS4_TAKE_WIDE");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
+        return on;
+    }
     static bool ra_picked() {
         static const bool on = [] {
             const char* e = ds4_env("DS4_READAHEAD_PICKED");
@@ -15680,6 +15691,10 @@ struct Model::Impl {
         helper_grp_start = (int*) dev((WE + 1) * 4);
         helper_grp_ent = (int*) dev(WE * 4);
         helper_n_groups = (int*) dev(4);
+        if (take_wide()) {
+            helper_take_done = (unsigned*) dev(16);
+            ok = ok && cudaMemset(helper_take_done, 0, 16) == cudaSuccess;
+        }
         void* m = nullptr;
         if (ok && !helper_fail("flags") &&
             cudaHostAlloc(&m, 4096 + (size_t) kRing * kWin * D * 4, cudaHostAllocMapped | cudaHostAllocPortable) ==
@@ -16192,8 +16207,12 @@ struct Model::Impl {
         bool ok = cudaSetDevice(helper_id) == cudaSuccess;
         if (ok) {
             const size_t D = (size_t) g.dim;
-            helper_take(reqs + slot, sq, l.k_exp, g.dim, l.helper_tab, l.n_exp, helper_plan, helper_w, helper_x,
-                        helper_flags + slot, helper_flags + 2 * kRing, helper_st);
+            if (helper_take_done != nullptr)
+                helper_take_wide(reqs + slot, sq, T, l.k_exp, g.dim, l.helper_tab, l.n_exp, helper_plan, helper_w,
+                                 helper_x, helper_flags + slot, helper_flags + 2 * kRing, helper_take_done, helper_st);
+            else
+                helper_take(reqs + slot, sq, l.k_exp, g.dim, l.helper_tab, l.n_exp, helper_plan, helper_w, helper_x,
+                            helper_flags + slot, helper_flags + 2 * kRing, helper_st);
             if (rh_serve) rh_mark(0);
             if (T > 1 && !tokens) {
                 gf::MoeWin mw;
