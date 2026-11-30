@@ -3274,70 +3274,56 @@ __global__ void __launch_bounds__(256) helper_take_kernel(const Req* req, unsign
     }
 }
 
-// (DS4_TAKE_WIDE) helper_take_kernel's work in gridDim.x blocks: its one block read the rows as volatile floats, one
-// lane a float at a time across the host link - 16 loads a lane a row in a row's 4,096 floats - which the traces put
-// at ~6.5 us a row between the lead's publish and the helper's take (#128 comment 7268944971).  Here each block's first
-// lane waits for the request as before, every lane then fences (its own acquire) and reads 16 bytes at a time with plain
-// loads (add_part_rows reads the answers so after its system fence); the last block out writes *ack.  Only block 0
-// polls the host's word, as the one block did; it hands the rest the request through device memory (done[1] the seq it
-// saw end the wait, done[2] its row count), which they poll in the GPU's L2 - not 64 lanes polling the host link
-__global__ void __launch_bounds__(256) helper_take_wide_kernel(const Req* req, unsigned seq, int k, int dim,
+// (DS4_TAKE_WIDE) helper_take_kernel in two launches: its one block read the rows as volatile floats, one lane a
+// float at a time from host memory - 16 loads a lane a row in a row's 4,096 floats - which 319a's traces put at ~41 us
+// between the lead's publish and the helper's take at 6 rows (#128 comment 7268944971).  The head waits for the request
+// in one block as before and takes the plan (st[0] = its rows, or -1: quit, nothing); the rows kernel - launched behind
+// it, so its blocks hold no place on the GPU while the request is awaited (320a: a wide kernel's waiting blocks slowed
+// the 2.68 helper's other streams) - fences and copies 16 bytes a lane with plain loads (add_part_rows reads the answers
+// so after wait_seq_kernel's fence), and its last block out writes *ack (st[1] its count, back to 0)
+__global__ void __launch_bounds__(256) helper_take_head_kernel(const Req* req, unsigned seq, int k,
                                                                const unsigned long long* __restrict__ tab, int n,
-                                                               unsigned long long* plan, float* w, float* x,
-                                                               unsigned* ack, const unsigned* quit, unsigned* done) {
-    __shared__ int live, rows;
+                                                               unsigned long long* plan, float* w, const unsigned* quit,
+                                                               unsigned* st) {
+    __shared__ int live;
     if (threadIdx.x == 0) {
-        if (blockIdx.x == 0) {
-            unsigned v;
-            while ((int) ((v = *(volatile const unsigned*) &req->seq) - seq) < 0 &&
-                   *(volatile const unsigned*) quit == 0u) {
+        unsigned v;
+        while ((int) ((v = *(volatile const unsigned*) &req->seq) - seq) < 0 && *(volatile const unsigned*) quit == 0u) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-                __nanosleep(200);
+            __nanosleep(200);
 #endif
-            }
-            __threadfence_system();
-            live = v == seq;
-            rows = live ? min(max(((const volatile Req*) req)->T, 1), kWin) : 0;
-            *(volatile unsigned*) (done + 2) = (unsigned) (live ? rows : -1);
-            __threadfence();
-            *(volatile unsigned*) (done + 1) = seq;   // (the others go: this request's rows, or -1 - quit, nothing)
-        } else {
-            while (*(volatile const unsigned*) (done + 1) != seq) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-                __nanosleep(200);
-#endif
-            }
-            __threadfence();
-            const int r = (int) *(volatile const unsigned*) (done + 2);
-            live = r >= 0;
-            rows = live ? r : 0;
         }
+        __threadfence_system();
+        live = v == seq;
     }
     __syncthreads();
-    __threadfence_system();
-    const int T = rows;
-    if (blockIdx.x == 0) {
-        const volatile Req* r = req;
-        for (int j = threadIdx.x; j < kWin * kPicks; j += blockDim.x) {
-            const int t = j / kPicks, i = j % kPicks;
-            unsigned long long p = 0ull;
-            if (t < T && i < k) {
-                const int e = r->ids[t][i];
-                if (e >= 0 && e < n) p = tab[e];
-            }
-            plan[j] = p;
-            w[j] = p != 0ull ? r->w[t][i] : 0.0f;
+    const volatile Req* r = req;
+    const int T = live ? min(max(r->T, 1), kWin) : 0;
+    for (int j = threadIdx.x; j < kWin * kPicks; j += blockDim.x) {
+        const int t = j / kPicks, i = j % kPicks;
+        unsigned long long p = 0ull;
+        if (t < T && i < k) {
+            const int e = r->ids[t][i];
+            if (e >= 0 && e < n) p = tab[e];
         }
+        plan[j] = p;
+        w[j] = p != 0ull ? r->w[t][i] : 0.0f;
     }
+    if (threadIdx.x == 0) st[0] = (unsigned) (live ? T : -1);
+}
+__global__ void __launch_bounds__(256) helper_take_rows_kernel(const Req* req, unsigned seq, int dim, float* x,
+                                                               unsigned* ack, unsigned* st) {
+    __threadfence_system();
+    const int T = (int) st[0];
     const int d4 = dim / 4;
     for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < T * d4; j += gridDim.x * blockDim.x)
         reinterpret_cast<float4*>(x)[j] = reinterpret_cast<const float4*>(req->x[j / d4])[j % d4];
     __syncthreads();
     if (threadIdx.x == 0) {
         __threadfence();   // (this block's copies before its count)
-        if (atomicAdd(done, 1u) == gridDim.x - 1) {
-            *done = 0u;
-            if (live) {
+        if (atomicAdd(st + 1, 1u) == gridDim.x - 1) {
+            st[1] = 0u;
+            if (T >= 0) {
                 __threadfence_system();
                 *(volatile unsigned*) ack = seq;
             }
@@ -4093,7 +4079,8 @@ void helper_take_wide(const Req* req, unsigned seq, int T, int k, int dim, const
     }
     const int n4 = std::max(1, std::min(T, kWin)) * (dim / 4);
     const int nb = std::max(1, std::min(64, (n4 + 255) / 256));
-    helper_take_wide_kernel<<<nb, 256, 0, s>>>(req, seq, k, dim, tab, n, plan, w, x, ack, quit, done);
+    helper_take_head_kernel<<<1, 256, 0, s>>>(req, seq, k, tab, n, plan, w, quit, done);
+    helper_take_rows_kernel<<<nb, 256, 0, s>>>(req, seq, dim, x, ack, done);
 }
 void signal_seq(unsigned* flag, unsigned seq, cudaStream_t s) { signal_seq_kernel<<<1, 1, 0, s>>>(flag, seq); }
 void init_pre(float* pre, int T, cudaStream_t s) { pdl_launch(init_pre_kernel, cdiv(T * 8, 128), 128, 0, s, pre, T); }

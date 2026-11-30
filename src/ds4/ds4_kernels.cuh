@@ -434,11 +434,11 @@ void add_part_rows(float* out, int T, int dim, const float* part, size_t stride,
 /// back to back) into x, and seq into *ack: it has read the slot, which the host's answer lets the device write again.
 void helper_take(const Req* req, unsigned seq, int k, int dim, const unsigned long long* tab, int n,
                  unsigned long long* plan, float* w, float* x, unsigned* ack, const unsigned* quit, cudaStream_t s);
-/// (DS4_TAKE_WIDE) helper_take in as many blocks as T rows of x need at 16 bytes a lane: every block waits for the
-/// request, block 0 takes the plan, each block copies its share of the rows, and the last block to finish writes *ack
-/// (done: 3 device words, zeroed once - the blocks' count, back to 0 after each request; the seq block 0 saw; its
-/// rows).  The same bytes in the same places as helper_take; T the host's count
-/// of the window's tokens sizes the grid (the request's own T bounds the copy).  dim % 4 != 0: helper_take.
+/// (DS4_TAKE_WIDE) helper_take in two launches: the head waits for the request in one block and takes the plan, then
+/// the rows kernel copies the T rows of x in as many blocks as they need at 16 bytes a lane and its last block writes
+/// *ack (done: 2 device words, zeroed once - the head's row count for the rows kernel; the blocks' count, back to 0).
+/// The same bytes in the same places as helper_take; T the host's count of the window's tokens sizes the rows grid (the
+/// request's own T bounds the copy).  dim % 4 != 0: helper_take.
 void helper_take_wide(const Req* req, unsigned seq, int T, int k, int dim, const unsigned long long* tab, int n,
                       unsigned long long* plan, float* w, float* x, unsigned* ack, const unsigned* quit, unsigned* done,
                       cudaStream_t s);
