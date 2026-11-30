@@ -3274,17 +3274,18 @@ __global__ void __launch_bounds__(256) helper_take_kernel(const Req* req, unsign
     }
 }
 
-// (DS4_TAKE_WIDE) helper_take_kernel in two launches: its one block read the rows as volatile floats, one lane a
-// float at a time from host memory - 16 loads a lane a row in a row's 4,096 floats - which 319a's traces put at ~41 us
-// between the lead's publish and the helper's take at 6 rows (#128 comment 7268944971).  The head waits for the request
-// in one block as before and takes the plan (st[0] = its rows, or -1: quit, nothing); the rows kernel - launched behind
-// it, so its blocks hold no place on the GPU while the request is awaited (320a: a wide kernel's waiting blocks slowed
-// the 2.68 helper's other streams) - fences and copies 16 bytes a lane with plain loads (add_part_rows reads the answers
-// so after wait_seq_kernel's fence), and its last block out writes *ack (st[1] its count, back to 0)
-__global__ void __launch_bounds__(256) helper_take_head_kernel(const Req* req, unsigned seq, int k,
-                                                               const unsigned long long* __restrict__ tab, int n,
-                                                               unsigned long long* plan, float* w, const unsigned* quit,
-                                                               unsigned* st) {
+// (DS4_TAKE_WIDE) helper_take_kernel with the rows read 16 bytes a lane, four loads in flight: its one block read
+// them as volatile floats - each lane's loads one after another from host memory, 16 a lane a row in a row's 4,096
+// floats - which 319a's traces put at ~41 us between the lead's publish and the helper's take at 6 rows (#128 comment
+// 7268944971).  One block still (320a: a kernel of many blocks waiting for the request held the 8060S from its other
+// streams; 320b: a rows kernel behind a one-block head waited a launch, the rows with the helper ~11 us after the
+// publish), of 512 lanes; after the wait every lane fences (its own acquire) and reads with plain loads, as
+// add_part_rows reads the answers after its system fence
+__global__ void __launch_bounds__(512) helper_take_vec_kernel(const Req* __restrict__ req, unsigned seq, int k, int dim,
+                                                              const unsigned long long* __restrict__ tab, int n,
+                                                              unsigned long long* __restrict__ plan,
+                                                              float* __restrict__ w, float* __restrict__ x,
+                                                              unsigned* ack, const unsigned* quit) {
     __shared__ int live;
     if (threadIdx.x == 0) {
         unsigned v;
@@ -3297,6 +3298,7 @@ __global__ void __launch_bounds__(256) helper_take_head_kernel(const Req* req, u
         live = v == seq;
     }
     __syncthreads();
+    __threadfence_system();
     const volatile Req* r = req;
     const int T = live ? min(max(r->T, 1), kWin) : 0;
     for (int j = threadIdx.x; j < kWin * kPicks; j += blockDim.x) {
@@ -3309,25 +3311,25 @@ __global__ void __launch_bounds__(256) helper_take_head_kernel(const Req* req, u
         plan[j] = p;
         w[j] = p != 0ull ? r->w[t][i] : 0.0f;
     }
-    if (threadIdx.x == 0) st[0] = (unsigned) (live ? T : -1);
-}
-__global__ void __launch_bounds__(256) helper_take_rows_kernel(const Req* req, unsigned seq, int dim, float* x,
-                                                               unsigned* ack, unsigned* st) {
-    __threadfence_system();
-    const int T = (int) st[0];
-    const int d4 = dim / 4;
-    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < T * d4; j += gridDim.x * blockDim.x)
-        reinterpret_cast<float4*>(x)[j] = reinterpret_cast<const float4*>(req->x[j / d4])[j % d4];
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        __threadfence();   // (this block's copies before its count)
-        if (atomicAdd(st + 1, 1u) == gridDim.x - 1) {
-            st[1] = 0u;
-            if (T >= 0) {
-                __threadfence_system();
-                *(volatile unsigned*) ack = seq;
-            }
+    const int d4 = dim / 4, n4 = T * d4;
+    float4* const dst = reinterpret_cast<float4*>(x);
+    for (int j0 = threadIdx.x; j0 < n4; j0 += 4 * (int) blockDim.x) {
+        float4 v[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int j = j0 + u * (int) blockDim.x;
+            if (j < n4) v[u] = reinterpret_cast<const float4*>(req->x[j / d4])[j % d4];
         }
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int j = j0 + u * (int) blockDim.x;
+            if (j < n4) dst[j] = v[u];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0 && live) {
+        __threadfence_system();
+        *(volatile unsigned*) ack = seq;
     }
 }
 
@@ -4070,17 +4072,13 @@ void helper_take(const Req* req, unsigned seq, int k, int dim, const unsigned lo
                  unsigned long long* plan, float* w, float* x, unsigned* ack, const unsigned* quit, cudaStream_t s) {
     helper_take_kernel<<<1, 256, 0, s>>>(req, seq, k, dim, tab, n, plan, w, x, ack, quit);
 }
-void helper_take_wide(const Req* req, unsigned seq, int T, int k, int dim, const unsigned long long* tab, int n,
-                      unsigned long long* plan, float* w, float* x, unsigned* ack, const unsigned* quit, unsigned* done,
-                      cudaStream_t s) {
-    if (dim % 4 != 0 || done == nullptr) {
+void helper_take_wide(const Req* req, unsigned seq, int k, int dim, const unsigned long long* tab, int n,
+                      unsigned long long* plan, float* w, float* x, unsigned* ack, const unsigned* quit, cudaStream_t s) {
+    if (dim % 4 != 0) {
         helper_take(req, seq, k, dim, tab, n, plan, w, x, ack, quit, s);
         return;
     }
-    const int n4 = std::max(1, std::min(T, kWin)) * (dim / 4);
-    const int nb = std::max(1, std::min(64, (n4 + 255) / 256));
-    helper_take_head_kernel<<<1, 256, 0, s>>>(req, seq, k, tab, n, plan, w, quit, done);
-    helper_take_rows_kernel<<<nb, 256, 0, s>>>(req, seq, dim, x, ack, done);
+    helper_take_vec_kernel<<<1, 512, 0, s>>>(req, seq, k, dim, tab, n, plan, w, x, ack, quit);
 }
 void signal_seq(unsigned* flag, unsigned seq, cudaStream_t s) { signal_seq_kernel<<<1, 1, 0, s>>>(flag, seq); }
 void init_pre(float* pre, int T, cudaStream_t s) { pdl_launch(init_pre_kernel, cdiv(T * 8, 128), 128, 0, s, pre, T); }

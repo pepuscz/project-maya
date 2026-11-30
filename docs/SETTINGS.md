@@ -1783,7 +1783,7 @@ lead's requests take them and each pick's sum joins the lead's CPU part once, be
 | `MAYA_DS4_HELPER_GB` | - | its experts' pool, GB |
 | `MAYA_DS4_WARM_CAP_GB` | - | required with the helper: the load's experts in host RAM, GB, beside the pool (an integrated GPU's pool is host RAM too); ignored under `DS4_REQUIRE_ALL_RAM=1` (every expert in RAM) |
 | `MAYA_DS4_HELPER_CHECK` | off | `1`: at load, two tokens per expert format through the helper against the CPU lane, and its grouped window path against its per-token one, bit for bit |
-| `MAYA_DS4_TAKE_WIDE` | off (0) | `1`: the helper waits for each request in one block as before, then copies the window's token rows from the request in host memory with as many blocks as they need, 16 bytes a lane, instead of that one block reading them a float at a time (2x RX 7900 XTX + 8060S helper, 6-row windows: ~41 us from the lead card's publish to the helper's take before, ~3 us with one wide kernel). The same bytes: the same answers |
+| `MAYA_DS4_TAKE_WIDE` | off (0) | `1`: the helper reads each request's token rows from host memory 16 bytes a lane, four loads in flight, in one block of 512 lanes, instead of 256 lanes reading them as single floats one at a time (2x RX 7900 XTX + 8060S helper, 6-row windows: ~41 us from the lead card's publish to the helper's take before). The same bytes: the same answers |
 
 Uniform EXL3 layers can also use the helper, including layers sharded across a target TP group. Enable
 `MAYA_DS4_HELPER_EXL3=1` explicitly; the helper stores complete experts and executes their contributions while
