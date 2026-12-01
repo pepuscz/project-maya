@@ -4175,6 +4175,33 @@ __global__ void add_part_rows_kernel(float* out, int n4, const float* part, size
         o[q] = make_float4(__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y), __fadd_rn(a.z, b.z), __fadd_rn(a.w, b.w));
     }
 }
+// (DS4_PART_POST) add_part_rows_kernel's add (its flag read once a block, as there) and hc_post_kernel's outputs for
+// one value e: the part is host-mapped, so a thread reads it once for its hc outputs, not once an output
+__global__ void hc_post_part_kernel(const float* __restrict__ y, const float* __restrict__ part, size_t stride,
+                                    const int* flag, const float* __restrict__ res, const float* __restrict__ post,
+                                    const float* __restrict__ comb, int dim, int hc, float* __restrict__ out) {
+    pdl_wait();
+    pdl_trigger();
+    const int e = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    __shared__ int on;
+    if (threadIdx.x == 0) on = flag[t];
+    __syncthreads();
+    if (e >= dim) return;
+    float v = y[(size_t) t * dim + e];
+    if (on != 0) v = __fadd_rn(v, part[(size_t) t * stride + e]);
+    const float* r = res + (size_t) t * hc * dim;
+    for (int k = 0; k < hc; ++k) {
+        float a = post[(size_t) t * 8 + k] * v;
+        for (int j = 0; j < hc; ++j) a += comb[(size_t) t * 64 + j * hc + k] * r[(size_t) j * dim + e];
+        out[(size_t) t * hc * dim + (size_t) k * dim + e] = a;
+    }
+}
+void hc_post_part(const float* y, const float* part, size_t stride, const int* flag, const float* res, const float* post,
+                  const float* comb, int dim, int hc, int T, float* out, cudaStream_t s) {
+    if (T > 0)
+        pdl_launch(hc_post_part_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s, y, part, stride, flag, res, post,
+                   comb, dim, hc, out);
+}
 void add_part_rows(float* out, int T, int dim, const float* part, size_t stride, const int* flag, cudaStream_t s) {
     // (dim and stride multiples of 4, out and part 16-byte aligned: a decode row's [D] floats, Resp's part rows)
     if (T > 0) pdl_launch(add_part_rows_kernel, dim3(std::max(1, cdiv(dim / 4, kThreads)), T), kThreads, 0, s, out, dim / 4,

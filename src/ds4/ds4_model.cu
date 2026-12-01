@@ -1480,6 +1480,9 @@ struct Model::Impl {
     // beside the KV rows, the compressor and the indexer, which read q's low rank but not q; the sparse attention waits
     // for both.  The same kernels on the same inputs: the same results (each stream its own GEMV scratch)
     bool attn_qs = false;
+    // DS4_PART_POST=1 (with DS4_MOE_LATE_PART): the late answer's rows added inside the MoE's hc_post (hc_post_part) - one
+    // launch for add_part_rows + hc_post, the same arithmetic (not with DS4_ABLATE, which reads the sum between them)
+    bool part_post = false;
     // (DS4_HC_FUSE) whether the fused split rounds x to int8 for the GEMVs after it: a GGUF's, whose q8 GEMVs take the
     // rows (PreQ8).  An EXL3 pack's GEMVs take x as F32, so there the fused launch writes x alone: the split, the norm
     // and the pre copy in one launch instead of three, the same bits (hc_fuse_check compares them, without the GEMVs)
@@ -3916,6 +3919,20 @@ struct Model::Impl {
                 return false;
             }
             attn_qs = std::strcmp(v, "1") == 0;
+        }
+        if (const char* v = ds4_env("DS4_PART_POST")) {   // (MAYA_DS4_PART_POST)
+            if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
+                err = std::string("DS4_PART_POST=") + v + ": 1 or 0";
+                return false;
+            }
+            part_post = std::strcmp(v, "1") == 0;
+            if (part_post && !moe_late_part()) {
+                err = "DS4_PART_POST needs DS4_MOE_LATE_PART=1";
+                return false;
+            }
+            if (part_post)
+                std::fprintf(stderr, "ds4: the late answer's rows added inside the MoE's hc_post, one launch "
+                                     "(DS4_PART_POST=1)\n");
         }
         if (const char* v = ds4_env("DS4_HC_MIX_SPLIT")) {   // (MAYA_DS4_HC_MIX_SPLIT)
             if (std::strcmp(v, "1") != 0 && std::strcmp(v, "2") != 0 && std::strcmp(v, "0") != 0) {
@@ -24292,6 +24309,8 @@ struct Model::Impl {
             if (mi == 0) st.experts += (int64_t) T * l.k_exp;
             if (mi == 0 && l.mtp) st.draft_experts += (int64_t) T * l.k_exp;
             if (nm > 1) allreduce(d.moe_out, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
+            // (DS4_PART_POST: the answer's add inside hc_post - no ablation between them)
+            const bool pp = late && part_post && (d.abl_r == nullptr || abl_on.empty());
             if (late) {   // (DS4_MOE_LATE_PART: every member, the answer's rows onto the group's sums)
                 // (DS4_ATTN_PF: the wait reads the next layer's weights ahead beside it - the same results)
                 const PfSet* ps = attn_pf != 0 && T <= kWin && (size_t) L0.il < pf_sets.size() &&
@@ -24301,11 +24320,15 @@ struct Model::Impl {
                                       : nullptr;
                 if (ps != nullptr) wait_seq_pf(&resps[slot].seq, sq, *ps, d.pf_stop, ++d.pf_tok, d.pf_blocks, s);
                 else wait_seq(&resps[slot].seq, sq, s);
-                add_part_rows(d.moe_out, T, D, resps[slot].part[0], kMaxDim, resps[slot].cpu, s);
+                if (!pp) add_part_rows(d.moe_out, T, D, resps[slot].part[0], kMaxDim, resps[slot].cpu, s);
             }
             if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
             ablate(d, d.moe_out, T, wp, s);
-            hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
+            if (pp)   // (DS4_PART_POST: the answer's rows inside hc_post)
+                hc_post_part(d.moe_out, resps[slot].part[0], kMaxDim, resps[slot].cpu, d.h, d.f_post, d.f_comb, D, H, T,
+                             d.h2, s);
+            else
+                hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
             std::swap(d.h, d.h2);
             if (acc_dump != nullptr) {
                 std::vector<float> av((size_t) T * (size_t) D);
