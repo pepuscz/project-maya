@@ -14473,8 +14473,10 @@ struct Model::Impl {
                                        q8 ? f + o_qd : nullptr, f + o_pre, f + o_post, f + o_comb,
                                        ffn ? f + o_copy : nullptr);
                     };
+                    // (outputs NaN-filled - 0xFF bytes - before the launches: a split that read its mixes before the
+                    //  row's last block stored them would read NaN and differ every time, not by luck)
                     bool ok = cudaMemcpyAsync(in, hin.data(), n_in * 4, cudaMemcpyHostToDevice, s) == cudaSuccess &&
-                              cudaMemsetAsync(out, 0xA5, 2 * set_bytes, s) == cudaSuccess &&
+                              cudaMemsetAsync(out, 0xFF, 2 * set_bytes, s) == cudaSuccess &&
                               cudaMemsetAsync(cnt, 0, (size_t) T * 4, s) == cudaSuccess;
                     if (ok) {
                         hc_mix(in, ffn ? l.hcf_fn : l.hca_fn, H * D, NM, T, g.eps, f0, s);   // the two launches
