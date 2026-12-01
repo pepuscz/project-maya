@@ -450,6 +450,7 @@ struct RoutePair {
     int rs_k = 0;
     int x_sent = 0;   // (DS4_X_EARLY: req->x already copied by the router GEMV's launch - the kernel leaves it)
     int warp_topk = 0;   // (DS4_ROUTE_WARP: route_pair sets it)
+    unsigned* pub_cnt = nullptr;   // (DS4_PUB_FOLD: the device's arrival count, 0 between launches - the last block publishes)
 };
 bool route_pair(const RoutePair& a, cudaStream_t s);
 /// Waits (one thread, on the device) until *seq_ptr == seq.

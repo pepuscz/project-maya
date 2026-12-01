@@ -3475,6 +3475,24 @@ __global__ void __launch_bounds__(512) route_ahead_kernel(const float* __restric
 // (ahead[0][off ..)): disjoint writes, read the same way; publish_kernel follows in a launch of its own, as
 // route_publish launches it.  (=2, a window's T rows: the pair a row, t = blockIdx.y, both logits rows 1024 apart as
 // the old kernels read them.)  The old kernels stay as they are: route_fuse_check (ds4_model.cu) compares the two
+// (DS4_PUB_FOLD) a route_pair block's end: every thread's stores ordered system-wide, then the block counts itself; the
+// launch's last block (2 T of them) publishes as publish_kernel does - na, T, a system fence, then seq - and zeroes the
+// count for the next launch
+__device__ __forceinline__ void route_pair_arrive(const RoutePair& a) {
+    if (a.pub_cnt == nullptr) return;
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x != 0) return;
+    const unsigned total = 2u * gridDim.y;
+    if (atomicAdd(a.pub_cnt, 1u) != total - 1u) return;
+    __threadfence_system();
+    a.req->na[0] = a.na0;
+    a.req->na[1] = a.na1;
+    a.req->T = a.T;
+    __threadfence_system();
+    *(volatile unsigned*) &a.req->seq = a.seq;
+    *(volatile unsigned*) a.pub_cnt = 0u;
+}
 __global__ void __launch_bounds__(512) route_pair_kernel(const RoutePair a) {
     if (blockIdx.x == 0) {
         __shared__ float sc[1024], bs[1024];
@@ -3563,6 +3581,7 @@ __global__ void __launch_bounds__(512) route_pair_kernel(const RoutePair a) {
         __syncthreads();
         if (a.req != nullptr && on_cpu && a.x_sent == 0)
             for (int i = threadIdx.x; i < a.dim; i += blockDim.x) a.req->x[t][i] = a.x[(size_t) t * a.dim + i];
+        route_pair_arrive(a);
         return;
     }
     __shared__ float bs[1024];
@@ -3597,6 +3616,7 @@ __global__ void __launch_bounds__(512) route_pair_kernel(const RoutePair a) {
                 }
                 __syncwarp();
             }
+        route_pair_arrive(a);
         return;
     }
     for (int r = 0; r < m; ++r) {
@@ -3621,6 +3641,7 @@ __global__ void __launch_bounds__(512) route_pair_kernel(const RoutePair a) {
         }
         __syncthreads();
     }
+    route_pair_arrive(a);
 }
 
 __global__ void publish_kernel(Req* req, int T, unsigned seq, int na0, int na1, Resp* resp, int* cpu_any,
@@ -4438,8 +4459,14 @@ bool route_pair(const RoutePair& a, cudaStream_t s) {
         return e != nullptr && std::atoi(e) == 1 ? 1 : 0;
     }();
     b.warp_topk = warp_env;
+    static const int pub_env = [] {   // DS4_PUB_FOLD=1 (opt-in): route_pair's last block publishes, no publish launch
+        const char* e = std::getenv("DS4_PUB_FOLD");
+        return e != nullptr && std::atoi(e) == 1 ? 1 : 0;
+    }();
+    if (!pub_env) b.pub_cnt = nullptr;
     route_pair_kernel<<<dim3(2, (unsigned) b.T), 512, 0, s>>>(b);
     if (cudaGetLastError() != cudaSuccess) return false;   // (a routing that did not go in is never published)
+    if (b.pub_cnt != nullptr) return true;   // (DS4_PUB_FOLD: published by the launch's last block)
     publish_kernel<<<1, 1, 0, s>>>(a.req, a.T, a.seq, a.na0, a.na1, nullptr, nullptr, nullptr);
     return cudaGetLastError() == cudaSuccess;
 }
