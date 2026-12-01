@@ -435,6 +435,7 @@ struct RoutePair {
     float rs_w = 0.0f;   // (route_pair sets these from MAYA_DS4_RESIDENT_SKIP_W / _TOPK)
     int rs_k = 0;
     int x_sent = 0;   // (DS4_X_EARLY: req->x already copied by DMA - the kernel leaves it; route_pair's x_done orders it)
+    int warp_topk = 0;   // (DS4_ROUTE_WARP: route_pair sets it)
 };
 /// x_done (DS4_X_EARLY, else nullptr): the event of req->x's copy - the publish waits for it, the routing does not
 bool route_pair(const RoutePair& a, cudaStream_t s, cudaEvent_t x_done = nullptr);

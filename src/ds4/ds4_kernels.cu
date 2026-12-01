@@ -3445,6 +3445,28 @@ __global__ void __launch_bounds__(512) route_pair_kernel(const RoutePair a) {
         __syncthreads();
         const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
         unsigned nf = 0u;   // (thread 0's: the picks that found no finite score)
+        if (a.warp_topk) {   // (DS4_ROUTE_WARP: warp 0 alone, the same rule - the largest score, then the lowest index)
+            if (wp == 0)
+                for (int r = 0; r < k; ++r) {
+                    float best = -FLT_MAX;
+                    int bix = 0x7fffffff;
+                    for (int i = lane; i < n; i += 32)
+                        if (bs[i] > best || (bs[i] == best && i < bix)) best = bs[i], bix = i;
+                    for (int o = 16; o > 0; o >>= 1) {
+                        const float ov = __shfl_xor_sync(0xffffffffu, best, o);
+                        const int oi = __shfl_xor_sync(0xffffffffu, bix, o);
+                        if (ov > best || (ov == best && oi < bix)) best = ov, bix = oi;
+                    }
+                    if (lane == 0) {
+                        int ix = bix;
+                        if (ix >= n) ix = 0, nf |= 1u << r;
+                        pick[r] = ix;
+                        bs[ix] = -FLT_MAX;
+                    }
+                    __syncwarp();
+                }
+            __syncthreads();
+        } else
         for (int r = 0; r < k; ++r) {
             float best = -FLT_MAX;
             int bix = 0x7fffffff;
@@ -3507,6 +3529,26 @@ __global__ void __launch_bounds__(512) route_pair_kernel(const RoutePair a) {
     }
     __syncthreads();
     const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
+    if (a.warp_topk) {   // (DS4_ROUTE_WARP: as block 0's)
+        if (wp == 0)
+            for (int r = 0; r < m; ++r) {
+                float best = -FLT_MAX;
+                int bix = 0x7fffffff;
+                for (int i = lane; i < n; i += 32)
+                    if (bs[i] > best || (bs[i] == best && i < bix)) best = bs[i], bix = i;
+                for (int o = 16; o > 0; o >>= 1) {
+                    const float ov = __shfl_xor_sync(0xffffffffu, best, o);
+                    const int oi = __shfl_xor_sync(0xffffffffu, bix, o);
+                    if (ov > best || (ov == best && oi < bix)) best = ov, bix = oi;
+                }
+                if (lane == 0) {
+                    req->ahead[t][off + r] = bix < n ? bix : -1;
+                    if (bix < n) bs[bix] = -FLT_MAX;
+                }
+                __syncwarp();
+            }
+        return;
+    }
     for (int r = 0; r < m; ++r) {
         float best = -FLT_MAX;
         int bix = 0x7fffffff;
@@ -4341,6 +4383,11 @@ bool route_pair(const RoutePair& a, cudaStream_t s, cudaEvent_t x_done) {
     RoutePair b = a;
     const ResidentSkip rs = resident_skip();
     b.rs_w = rs.w, b.rs_k = rs.k;
+    static const int warp_env = [] {   // DS4_ROUTE_WARP=1 (opt-in): each block's top k by one warp, the same picks
+        const char* e = std::getenv("DS4_ROUTE_WARP");
+        return e != nullptr && std::atoi(e) == 1 ? 1 : 0;
+    }();
+    b.warp_topk = warp_env;
     route_pair_kernel<<<dim3(2, (unsigned) b.T), 512, 0, s>>>(b);
     if (cudaGetLastError() != cudaSuccess) return false;   // (a routing that did not go in is never published)
     if (x_done != nullptr && cudaStreamWaitEvent(s, x_done, 0) != cudaSuccess) return false;   // (DS4_X_EARLY's copy)
