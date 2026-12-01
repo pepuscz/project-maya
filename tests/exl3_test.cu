@@ -2524,6 +2524,32 @@ void bench_mv() {
 // VRAM as the engine's do (40 x 64 MB is past the 96 MB Infinity Cache), and with one layer's weights repeated (what
 // --bench-mv measures: from the cache).  BENCH_MVC_ROWS (default 1,2,3,4,6) activations a call; DS4_EXL3_NT as the
 // engine reads it.  Prints us a call and GB/s a shape (its call chained over the layers) and us a layer for the six.
+// --bench-mv-chain's prefetch: one launch reads ranges in order (all blocks on range 0, then range 1, ...), 4 uint4 a
+// thread in flight - what a card could read into the Infinity Cache while it waits for the helper; sink keeps the loads
+struct PfRanges {
+    const uint4* p[16];
+    size_t n[16];   // uint4s
+    int nr;
+};
+__global__ void __launch_bounds__(256) pf_ranges_kernel(const PfRanges r, unsigned* sink) {
+    uint32_t acc = 0u;
+    const size_t st = (size_t) gridDim.x * blockDim.x, t0 = blockIdx.x * (size_t) blockDim.x + threadIdx.x;
+    for (int k = 0; k < r.nr; ++k) {
+        const uint4* p = r.p[k];
+        const size_t n = r.n[k];
+        size_t i = t0;
+        for (; i + 3 * st < n; i += 4 * st) {
+            const uint4 a = p[i], b = p[i + st], c = p[i + 2 * st], d = p[i + 3 * st];
+            acc ^= a.x ^ a.y ^ a.z ^ a.w ^ b.x ^ b.y ^ b.z ^ b.w ^ c.x ^ c.y ^ c.z ^ c.w ^ d.x ^ d.y ^ d.z ^ d.w;
+        }
+        for (; i < n; i += st) {
+            const uint4 a = p[i];
+            acc ^= a.x ^ a.y ^ a.z ^ a.w;
+        }
+    }
+    if (acc == 0x9e3779b9u) atomicAdd(sink, 1u);
+}
+
 void bench_mv_chain() {
     auto env_int = [](const char* n, int d) {
         const char* v = std::getenv(n);
@@ -2586,6 +2612,16 @@ void bench_mv_chain() {
     cudaEvent_t a, b;
     cudaEventCreate(&a);
     cudaEventCreate(&b);
+    // BENCH_MVC_PF (default 1): the prefetch case; BENCH_MVC_PF_BLOCKS its grid (default 4 a CU)
+    const bool pf_on = env_int("BENCH_MVC_PF", 1) != 0;
+    int ncu = 0, cdev = 0;
+    CK(cudaGetDevice(&cdev));
+    CK(cudaDeviceGetAttribute(&ncu, cudaDevAttrMultiProcessorCount, cdev));
+    const int pf_blocks = std::max(1, env_int("BENCH_MVC_PF_BLOCKS", 4 * ncu));
+    std::vector<cudaEvent_t> pev((size_t) L * 4);
+    for (cudaEvent_t& e : pev) CK(cudaEventCreate(&e));
+    unsigned* d_sink = nullptr;
+    CK(cudaMalloc(&d_sink, 4));
     for (const int R : rows_list) {
         // the jobs of call ci of layer l, R activations each
         auto jobs_of = [&](int l, size_t ci, ex::MvJob* jb) {
@@ -2631,6 +2667,57 @@ void bench_mv_chain() {
         });
         std::printf("  mvc rows %d: six calls %7.1f us a layer (%5.0f GB/s), %d layers cold\n", R, chain / L,
                     layer_bytes / (chain / L) / 1e3, L);
+        // pf: before each layer's six calls one launch reads its attention calls' tiles (wq_a+wkv .. wo_b, in the order
+        // the calls use them) - the four attention calls and the two shared expert calls timed after it (median of
+        // `passes`, a layer's sums over the L layers), and the prefetch's own time
+        if (pf_on) {
+            std::vector<float> tpf, tat, tsh;
+            for (int p = -1; p < passes; ++p) {
+                for (int l = 0; l < L; ++l) {
+                    PfRanges pr{};
+                    for (size_t ci = 0; ci < 4; ++ci)
+                        for (Dev& dv : W[(size_t) l][ci]) {
+                            const size_t nb = (size_t) dv.m.k * dv.m.n * k2 / 16;   // trellis bytes
+                            pr.p[pr.nr] = (const uint4*) dv.tr;
+                            pr.n[pr.nr++] = nb / 16;
+                        }
+                    cudaEventRecord(pev[(size_t) l * 4], 0);
+                    pf_ranges_kernel<<<pf_blocks, 256>>>(pr, d_sink);
+                    cudaEventRecord(pev[(size_t) l * 4 + 1], 0);
+                    for (size_t ci = 0; ci < calls.size(); ++ci) {
+                        if (ci == 4) cudaEventRecord(pev[(size_t) l * 4 + 2], 0);
+                        const int nj = jobs_of(l, ci, jb);
+                        if (!ex::mv(jb, nj, 0)) std::abort();
+                    }
+                    cudaEventRecord(pev[(size_t) l * 4 + 3], 0);
+                }
+                CK(cudaDeviceSynchronize());
+                if (p < 0) continue;   // (a warm-up pass)
+                float spf = 0, sat = 0, ssh = 0;
+                for (int l = 0; l < L; ++l) {
+                    float m0 = 0, m1 = 0, m2 = 0;
+                    cudaEventElapsedTime(&m0, pev[(size_t) l * 4], pev[(size_t) l * 4 + 1]);
+                    cudaEventElapsedTime(&m1, pev[(size_t) l * 4 + 1], pev[(size_t) l * 4 + 2]);
+                    cudaEventElapsedTime(&m2, pev[(size_t) l * 4 + 2], pev[(size_t) l * 4 + 3]);
+                    spf += m0;
+                    sat += m1;
+                    ssh += m2;
+                }
+                tpf.push_back(1000.0f * spf / L);
+                tat.push_back(1000.0f * sat / L);
+                tsh.push_back(1000.0f * ssh / L);
+            }
+            auto med = [](std::vector<float> v) {
+                std::sort(v.begin(), v.end());
+                return (double) v[v.size() / 2];
+            };
+            size_t abytes = 0;
+            for (size_t ci = 0; ci < 4; ++ci)
+                for (int j : calls[ci].jobs) abytes += hm[(size_t) j].tr.size() * 4;
+            std::printf("  mvc rows %d pf: prefetch %6.1f us (%5.0f GB/s, %d blocks), then attention four %6.1f us, "
+                        "shared two %6.1f us a layer\n", R, med(tpf), abytes / med(tpf) / 1e3, pf_blocks, med(tat),
+                        med(tsh));
+        }
         for (size_t ci = 0; ci < calls.size(); ++ci) {
             size_t cbytes = 0;
             for (int j : calls[ci].jobs) cbytes += hm[(size_t) j].tr.size() * 4;
@@ -2657,6 +2744,8 @@ void bench_mv_chain() {
                 cudaFree(dv.suh);
                 cudaFree(dv.svh);
             }
+    for (cudaEvent_t& e : pev) cudaEventDestroy(e);
+    cudaFree(d_sink);
     cudaFree(d_x);
     cudaFree(d_y);
     (void) nsh;
