@@ -618,6 +618,123 @@ __global__ void __launch_bounds__(1024) hc_split_pre_norm_kernel(const HcFuse a)
     if (on) comb[lane] = c;
 }
 
+// (DS4_HC_MSN) hc_mix + hc_split_pre_norm in one launch (ds4_kernels.cuh); grid (n_mix + 1, T), kThreads threads;
+// hc_msn_check (ds4_model.cu) compares it with the two launches byte for byte at load
+__global__ void __launch_bounds__(kThreads) hc_msn_kernel(const HcMsn a) {
+    pdl_wait();
+    pdl_trigger();
+    const size_t t = blockIdx.y;
+    const HcFuse& f = a.f;
+    const int dim = f.dim, hc = f.hc;
+    const int lane = threadIdx.x & 31, rw = threadIdx.x >> 5;   // (kThreads = 8 warps)
+    if ((int) blockIdx.x == a.n_mix) {
+        // hc_split_pre_norm's norm block: virtual thread x = (rw + 8 j) * 32 + lane of its 1024, j < 4
+        __shared__ float red[32];
+        __shared__ float total;
+        const float* mix = f.mix + 8 * t;
+        const float* h = f.h + t * (size_t) hc * dim;
+        float* x = f.x + t * (size_t) dim;
+        int8_t* q = f.q != nullptr ? f.q + t * (size_t) dim : nullptr;
+        float* qd = f.qd != nullptr ? f.qd + t * (size_t) (dim / 32) : nullptr;
+        float r[4][8];
+        float ss[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int vx = (rw + 8 * j) * 32 + lane;
+            ss[j] = 0.0f;
+            int n = 0;
+            for (int e = vx; e < dim; e += 1024, ++n) {
+                float v = 0.0f;
+                for (int s = 0; s < hc; ++s) v += mix[s] * h[(size_t) s * dim + e];
+                r[j][n] = v;
+                ss[j] += v * v;
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {   // (block_sum: each warp's butterfly, then the 32 warps' sums in warp 0)
+            const float w = warp_sum(ss[j]);
+            if (lane == 0) red[rw + 8 * j] = w;
+        }
+        __syncthreads();
+        if (rw == 0) {
+            const float u = warp_sum(red[lane]);
+            if (lane == 0) total = u;
+        }
+        __syncthreads();
+        const float inv = rsqrtf(total / (float) dim + f.eps);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int vx = (rw + 8 * j) * 32 + lane;
+            int n = 0;
+            for (int e = vx; e < dim; e += 1024, ++n) {
+                const float v = f.w != nullptr ? r[j][n] * inv * f.w[e] : r[j][n];
+                x[e] = v;
+                if (q == nullptr) continue;
+                float am = fabsf(v);
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+                const float sc = am / 127.0f;
+                q[e] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
+                if (lane == 0) qd[e / 32] = sc;
+            }
+        }
+        return;
+    }
+    // hc_mix_kernel's block m, then (the row's last) the split warp
+    __shared__ unsigned last;
+    __shared__ float mx[32];
+    const int m = blockIdx.x;
+    const float v = hc_mix_value(f.h, a.fn, hc * dim, a.mix_eps, m, (int) t);
+    float* mixes = (float*) f.mixes;
+    if (threadIdx.x == 0) {
+        mixes[t * 32 + m] = v;
+        __threadfence();   // (the mix stored before the count says so)
+        last = atomicAdd(a.cnt + t, 1u) == (unsigned) a.n_mix - 1 ? 1u : 0u;
+    }
+    __syncthreads();
+    if (last == 0u || threadIdx.x >= 32) return;
+    __threadfence();
+    mx[lane] = lane < a.n_mix ? ld_fresh(mixes + t * 32 + lane) : 0.0f;
+    __syncwarp();
+    if (lane == 0) a.cnt[t] = 0u;   // (every mix block of the row has counted: the next launch finds 0)
+    float* pre = f.pre + 8 * t;
+    float* post = f.post + 8 * t;
+    float* comb = f.comb + 64 * t;
+    float* pre_copy = f.pre_copy != nullptr ? f.pre_copy + 8 * t : nullptr;
+    const float eps = f.hc_eps;
+    float pv = 0.0f;
+    if (lane < hc) {
+        pv = 1.0f / (1.0f + expf(-(mx[lane] * f.scale[0] + f.base[lane]))) + eps;
+        pre[lane] = pv;
+        post[lane] = 2.0f / (1.0f + expf(-(mx[hc + lane] * f.scale[1] + f.base[hc + lane])));
+    }
+    if (pre_copy != nullptr && lane < 8) {
+        if (lane < hc) pre_copy[lane] = pv;
+        else ((uint32_t*) pre_copy)[lane] = ((const uint32_t*) pre)[lane];
+    }
+    const bool on = lane < 16;
+    float c = on ? mx[8 + lane] * f.scale[2] + f.base[8 + lane] : -FLT_MAX;
+    auto row_sum = [&](float u) {
+        u += __shfl_xor_sync(0xffffffffu, u, 1);
+        return u + __shfl_xor_sync(0xffffffffu, u, 2);
+    };
+    auto col_sum = [&](float u) {
+        u += __shfl_xor_sync(0xffffffffu, u, 4);
+        return u + __shfl_xor_sync(0xffffffffu, u, 8);
+    };
+    float mm = fmaxf(c, __shfl_xor_sync(0xffffffffu, c, 1));
+    mm = fmaxf(mm, __shfl_xor_sync(0xffffffffu, mm, 2));
+    c = on ? expf(c - mm) : 0.0f;
+    c = c / row_sum(c) + eps;
+    c = on ? c : 0.0f;
+    c = c / (col_sum(c) + eps);
+    for (int it = 1; it < f.iters; ++it) {
+        c = c / (row_sum(c) + eps);
+        c = c / (col_sum(c) + eps);
+    }
+    if (on) comb[lane] = c;
+}
+
 // ---------------------------------------------------------------- gemv over F16 weights, a warp a row
 __global__ void __launch_bounds__(kThreads) gemv_f16_kernel(const uint16_t* __restrict__ W, const float* __restrict__ x,
                                                             int n, int k, float alpha, float* __restrict__ y) {
@@ -4133,6 +4250,9 @@ bool hc_mix_rows(const float* h, const float* fn, int hcdim, int n_mix, int T, f
 }
 void hc_split_pre_norm(const HcFuse& a, cudaStream_t s, int T) {
     hc_split_pre_norm_kernel<<<dim3(2, (unsigned) std::max(1, T)), 1024, 0, s>>>(a);
+}
+void hc_msn(const HcMsn& a, cudaStream_t s, int T) {
+    if (T > 0) pdl_launch(hc_msn_kernel, dim3(a.n_mix + 1, T), kThreads, 0, s, a);
 }
 void engram_dequant_tok(const uint8_t* src, size_t per, int cols, int T, int hd, float* out, cudaStream_t s, int fmt) {
     if (T > 0) pdl_launch(engram_dequant_tok_kernel, T * cols, kThreads, 0, s, src, per, cols, hd, out, fmt);
