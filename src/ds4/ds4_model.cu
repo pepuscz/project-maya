@@ -28,6 +28,7 @@
 #include "ds4_kernels.cuh"
 #include "ds4_lane_parity.hpp"
 #include "ds4_peer_cuda_compat.cuh"  // (the HIP names the peer all-reduce uses, on CUDA)
+#include "ds4_peer_vmm.hpp"          // (MAYA_DS4_PEER_VMM: peer access per allocation, not per context)
 #include "ds4_lt.hpp"
 #include "ds4_marks.hpp"
 #include "ds4_markov_q8.hpp"
@@ -2579,8 +2580,11 @@ struct Model::Impl {
     std::vector<std::pair<void*, size_t>> host_maps;
     bool host_pinned = false;   // host_maps page-locked (chunk > 0, when the OS let them all be: #521)
 
+    enum class DeviceInit { zero, uninitialized };
+
     template <class T>
-    bool dalloc(Dev& d, T*& p, size_t n, std::string& err, size_t* acct = nullptr) {
+    bool dalloc(Dev& d, T*& p, size_t n, std::string& err, size_t* acct = nullptr,
+                DeviceInit init = DeviceInit::zero) {
         void* v = nullptr;
         cudaSetDevice(d.id);
         const size_t b = align256(n * sizeof(T));
@@ -2599,18 +2603,20 @@ struct Model::Impl {
                   ")";
             return false;
         }
-        // zeroed before anything lands in it: the loads copy in on the default stream, which the non-blocking d.st
-        // does not order against - a zeroing still queued there could wipe the weights just copied
-        cudaError_t ze = cudaMemsetAsync(v, 0, b, d.st);
-        if (ze == cudaSuccess) ze = cudaStreamSynchronize(d.st);
-        if (ze != cudaSuccess) {
-            // (the driver's reason too: a small zeroing that fails is an earlier error surfacing on this stream's wait,
-            //  not this buffer - #805 read only "zeroing 0 MiB on CUDA0 failed")
-            (void) cudaGetLastError();
-            cudaFree(v);
-            err = "zeroing " + (b < (1u << 20) ? std::to_string(b >> 10) + " KiB" : std::to_string(b >> 20) + " MiB") +
-                  " on CUDA" + std::to_string(d.id) + " failed (" + cudaGetErrorString(ze) + ")";
-            return false;
+        if (init == DeviceInit::zero) {
+            // zeroed before anything lands in it: the loads copy in on the default stream, which the non-blocking d.st
+            // does not order against - a zeroing still queued there could wipe the weights just copied
+            cudaError_t ze = cudaMemsetAsync(v, 0, b, d.st);
+            if (ze == cudaSuccess) ze = cudaStreamSynchronize(d.st);
+            if (ze != cudaSuccess) {
+                // (the driver's reason too: a small zeroing that fails is an earlier error surfacing on this stream's wait,
+                //  not this buffer - #805 read only "zeroing 0 MiB on CUDA0 failed")
+                (void) cudaGetLastError();
+                cudaFree(v);
+                err = "zeroing " + (b < (1u << 20) ? std::to_string(b >> 10) + " KiB" : std::to_string(b >> 20) + " MiB") +
+                      " on CUDA" + std::to_string(d.id) + " failed (" + cudaGetErrorString(ze) + ")";
+                return false;
+            }
         }
         d.allocs.push_back(v);
         if (acct) *acct += b;
@@ -2806,36 +2812,79 @@ struct Model::Impl {
         size_t bytes;
     };
     std::vector<P2pBuf> p2p_todo;
+#if !defined(MAYA_USE_HIP)
+    // (MAYA_DS4_PEER_VMM) the buffers granted to peers per allocation: never in Dev::allocs (cudaFree does not take
+    // them), released with the process
+    std::vector<vmm::Buf> vmm_bufs;
+#endif
     // DS4_AR_P2P: the buffers gmap noted moved into their home GPU's memory, the members given peer access to it;
-    // where the room is short a buffer stays host-mapped (the kernels take either)
+    // where the room is short a buffer stays host-mapped (the kernels take either).  MAYA_DS4_PEER_VMM=1 (CUDA): each
+    // buffer granted to the members alone (cuMemSetAccess), no cudaDeviceEnablePeerAccess - which maps the home GPU's
+    // whole context for its peers and fails where that is more than their BAR1 (RTX 4090 D: 32 GiB)
     void p2p_place() {
         if (p2p_todo.empty()) return;
         int cur = 0;
         cudaGetDevice(&cur);
         size_t moved = 0, kept = 0;
+#if !defined(MAYA_USE_HIP)
+        const bool use_vmm = vmm::wanted();
+#else
+        const bool use_vmm = false;
+#endif
+        std::string vmm_why;
+        size_t unused = 0;
         for (const P2pBuf& b : p2p_todo) {
             bool ok = true;
-            for (int id : b.members) {
-                if (id == b.home) continue;
-                cudaSetDevice(id);
-                const cudaError_t pe = cudaDeviceEnablePeerAccess(b.home, 0);
-                if (pe != cudaSuccess) (void) cudaGetLastError();   // (AlreadyEnabled: not left for a later check)
-                if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) ok = false;
-            }
             void* v = nullptr;
-            cudaSetDevice(b.home);
-            if (ok && (cudaMalloc(&v, b.bytes) != cudaSuccess || cudaMemset(v, 0, b.bytes) != cudaSuccess)) {
-                (void) cudaGetLastError();
-                if (v != nullptr) cudaFree(v);
-                v = nullptr;
+#if defined(DS4_CUDA_PEER_AR) && !defined(MAYA_USE_HIP)
+            // (a group whose prompt all-reduces go peer to peer, init_peer_ar: its chunk rows and flags are never read -
+            //  left host-mapped, not 640 MB of its first GPU's VRAM at chunks of 8192)
+            bool idle = false;
+            for (const Group& G : groups)
+                if (G.peer_arb_on && *b.where != nullptr &&
+                    (*b.where == (void*) G.arb.data || *b.where == (void*) G.arb.flags ||
+                     *b.where == (void*) G.arb.pflags) &&
+                    *b.where != (void*) G.ar.data && *b.where != (void*) G.ar.flags && *b.where != (void*) G.ar.pflags)
+                    idle = true;
+            if (use_vmm && idle) {
+                unused += b.bytes;
+                continue;
+            }
+#endif
+            if (use_vmm) {
+#if !defined(MAYA_USE_HIP)
+                std::vector<int> peers;
+                for (int id : b.members)
+                    if (id != b.home) peers.push_back(id);
+                vmm::Buf vb;
+                if (vmm::alloc(b.home, peers, b.bytes, vb, vmm_why)) {
+                    v = vb.ptr;
+                    vmm_bufs.push_back(vb);
+                }
+#endif
+            } else {
+                for (int id : b.members) {
+                    if (id == b.home) continue;
+                    cudaSetDevice(id);
+                    const cudaError_t pe = cudaDeviceEnablePeerAccess(b.home, 0);
+                    if (pe != cudaSuccess) (void) cudaGetLastError();   // (AlreadyEnabled: not left for a later check)
+                    if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) ok = false;
+                }
+                cudaSetDevice(b.home);
+                if (ok && (cudaMalloc(&v, b.bytes) != cudaSuccess || cudaMemset(v, 0, b.bytes) != cudaSuccess)) {
+                    (void) cudaGetLastError();
+                    if (v != nullptr) cudaFree(v);
+                    v = nullptr;
+                }
             }
             if (v == nullptr) {
                 kept += b.bytes;
                 continue;
             }
+            cudaSetDevice(b.home);
             cudaDeviceSynchronize();
             for (Dev& d : devs)
-                if (d.id == b.home) d.allocs.push_back(v);   // (freed with the GPU's others)
+                if (d.id == b.home && !use_vmm) d.allocs.push_back(v);   // (freed with the GPU's others)
             void* old = *b.where;
             for (Group& G : groups)   // (G.arb = G.ar copies: every field that held the host rows now holds these)
                 for (ArGroup* a : {&G.ar, &G.arb})
@@ -2848,9 +2897,14 @@ struct Model::Impl {
             moved += b.bytes;
         }
         cudaSetDevice(cur);
+        if (unused > 0)
+            std::fprintf(stderr, "ds4: DS4_AR_P2P: %.1f MB of prompt all-reduce rows left host-mapped and unused (the peer "
+                                 "prompt all-reduce replaces them)\n", unused / 1e6);
         std::fprintf(stderr, "ds4: DS4_AR_P2P: %.1f MB of all-reduce buffers in their group's first GPU, peers reaching "
-                             "them directly%s\n", moved / 1e6,
-                     kept > 0 ? (", " + std::to_string(kept >> 20) + " MiB left host-mapped (no room)").c_str() : "");
+                             "them directly%s%s\n", moved / 1e6,
+                     use_vmm ? " (MAYA_DS4_PEER_VMM: granted per allocation, no context-wide peer access)" : "",
+                     kept > 0 ? (", " + std::to_string(kept >> 20) + " MiB left host-mapped (" +
+                                 (vmm_why.empty() ? std::string("no room") : vmm_why) + ")").c_str() : "");
         p2p_todo.clear();
     }
     template <class T>
@@ -5168,7 +5222,9 @@ struct Model::Impl {
                 for (int m = 0; m < l.nm; ++m) {   // (each member its own: the flow's members decide them each)
                     Layer& x = member(l, m);
                     if (!halloc(x.vs_pin, (size_t) l.n_exp, err)) return false;
-                    if (!dalloc(devs[(size_t) x.dev], x.vs_dev, (size_t) l.n_exp, err)) return false;
+                    // Prefill copies the whole routing table on the same stream before moe_sort reads it.
+                    if (!dalloc(devs[(size_t) x.dev], x.vs_dev, (size_t) l.n_exp, err, nullptr,
+                                DeviceInit::uninitialized)) return false;
                 }
             }
         }
@@ -10414,6 +10470,25 @@ struct Model::Impl {
         const bool leaves_none = logical == 0 || logical - std::min(logical, used) < (size_t) spare_cores + 1;
         for (size_t X = 0; X < c.cpus.size(); ++X) {
             std::vector<int> v = c.cpus[X];
+            // Opt-in: order only the CPU-lane workers without restricting the rest of the engine.
+            // The list is filtered to this part's allowed CPUs and any unlisted CPUs retain their original order.
+            if (X == 0 && c.cpus.size() == 1) {
+                const char* order = ds4_env("DS4_CPU_LANE_CPUS");
+                if (order != nullptr && *order != 0) {
+                    std::vector<int> reordered;
+                    for (int cpu : cpu_list(order))
+                        if (std::find(v.begin(), v.end(), cpu) != v.end() &&
+                            std::find(reordered.begin(), reordered.end(), cpu) == reordered.end())
+                            reordered.push_back(cpu);
+                    for (int cpu : v)
+                        if (std::find(reordered.begin(), reordered.end(), cpu) == reordered.end())
+                            reordered.push_back(cpu);
+                    if (!reordered.empty()) {
+                        v = std::move(reordered);
+                        std::fprintf(stderr, "ds4: CPU lane order: DS4_CPU_LANE_CPUS (%zu allowed CPUs)\n", v.size());
+                    }
+                }
+            }
             if (X == 0) v.erase(std::remove(v.begin(), v.end(), svc), v.end());   // (the service thread's)
             if (X == 0 && o.cpu_threads <= 0 && leaves_none && (int) v.size() > spare_cores + 1)
                 v.resize(v.size() - (size_t) spare_cores);
@@ -11555,6 +11630,17 @@ struct Model::Impl {
         return any;
     }
 
+    // DS4_EG_LATE=1 (opt-in): a run of one chunk does not wait for all its Engram rows before its first layer - each
+    // Engram layer waits for its own table's rows (the reader puts them out table by table, the first layer's first),
+    // so the layers before it run while the rest are read (a small read's start: ~35 rows a token, from the SSD when
+    // the page cache does not hold them).  The same rows in: the same bits
+    static bool eg_late_on() {
+        static const bool on = [] {
+            const char* v = ds4_env("DS4_EG_LATE");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
     // ---- Engram: a window's rows of one table (Engram layer li), tokens p0 .. p0 + T - 1 into dst ([token] of [cols]
     // [hd] codes then the scales; nullptr: h_eg).  eg_issue serves the rows already fetched from the row cache (and a
     // row the window needs twice from one read) and hands the rest to the reader's threads; eg_finish waits for them,
@@ -12028,11 +12114,22 @@ struct Model::Impl {
     // ... the low-bit ones (ds4_iq's types): as above, through ggml-cpu's dots (gg::iq_cpu_*) - each token's input
     // quantized once to the weight type's activation (Q8_K) in its c_xh row's bytes, then (h whole) its h the same
     // (DS4_LANE_PARITY: the device's arithmetic instead, cpu_experts_par, where the layer's types have its rows)
+    // Rows a CPU-lane job: 64 by default, or about rows / (jobs x pool threads), rounded down to `unit`.
+    int lane_rows(int rows, int unit) const {
+        static const long jobs = [] {
+            const char* v = ds4_env("DS4_LANE_JOBS");
+            return v != nullptr ? std::max(0L, std::strtol(v, nullptr, 10)) : 0L;
+        }();
+        if (jobs == 0) return 64;
+        const int per_job = (int) ((rows / jobs) / pools[0]->size());
+        return std::clamp(per_job / unit * unit, unit, 64);
+    }
+
     void cpu_experts_iq(const Layer& l, const float* x, const std::vector<Ent>& ents, size_t ldx, const int* ord) {
         if (lane_par_layer(l)) return cpu_experts_par(l, x, ents, ldx, ord);
-        constexpr int RB = 64;   // rows a job
-        const int E = g.dim, FF = g.ff, FFh = FF / NH, Eh = E / NH;
-        const int GB = (FFh + RB - 1) / RB, DB = (Eh + RB - 1) / RB, ne = (int) ents.size();
+        const int E = g.dim, FF = g.ff, FFh = FF / NH, Eh = E / NH, ne = (int) ents.size();
+        const int RB = lane_rows(ne * FFh, 8), RD = lane_rows(ne * Eh, 8);   // rows a job: gate / up, down
+        const int GB = (FFh + RB - 1) / RB, DB = (Eh + RD - 1) / RD;
         gg::IqCpu fm;
         std::string ferr;
         if (!gg::iq_cpu_fmt(gg::expert_type(l.lay, 0), gg::expert_type(l.lay, 2), E, FF, fm, ferr) ||
@@ -12097,7 +12194,7 @@ struct Model::Impl {
         for (int X = 0; X < NH; ++X)
             f[X] = [&, X](int j) {
                 const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / DB] : j / DB)];
-                const int r0 = X * Eh + (j % DB) * RB, r1 = std::min(X * Eh + Eh, r0 + RB);
+                const int r0 = X * Eh + (j % DB) * RD, r1 = std::min(X * Eh + Eh, r0 + RD);
                 const void* hp[gg::kMxCpuMaxN];
                 float* yp[gg::kMxCpuMaxN];
                 for (int i = 0; i < en.n; ++i) {
@@ -12115,9 +12212,10 @@ struct Model::Impl {
     // token t's at row t, then a row a slot), both kinds' fit there.
     void cpu_experts_both(const Layer& l, const float* x, const std::vector<Ent>& ents, size_t ldx, const int* ord,
                           bool mx_gu) {
-        constexpr int RB = 64;   // rows a job
-        const int E = g.dim, FF = g.ff, FFh = FF / NH, Eh = E / NH;
-        const int GB = (FFh + RB - 1) / RB, DB = (Eh + RB - 1) / RB, ne = (int) ents.size();
+        const int E = g.dim, FF = g.ff, FFh = FF / NH, Eh = E / NH, ne = (int) ents.size();
+        // rows a job: gate / up, down - an MXFP4 role's whole 32-row groups (mx_rows sees the groups it saw at 64)
+        const int RB = lane_rows(ne * FFh, mx_gu ? 32 : 8), RD = lane_rows(ne * Eh, mx_gu ? 8 : 32);
+        const int GB = (FFh + RB - 1) / RB, DB = (Eh + RD - 1) / RD;
         const int tq = gg::expert_type(l.lay, mx_gu ? 2 : 0);   // (the low-bit role's type: its activation's)
         gg::IqCpu fm;
         std::string ferr;
@@ -12171,7 +12269,7 @@ struct Model::Impl {
                                        r0 - X * FFh, r1 - X * FFh, lim);
                     return;
                 }
-                float yg[gg::kMxCpuMaxN][RB], yu[gg::kMxCpuMaxN][RB];
+                float yg[gg::kMxCpuMaxN][64], yu[gg::kMxCpuMaxN][64];   // (RB <= 64)
                 float *gp[gg::kMxCpuMaxN], *up[gg::kMxCpuMaxN];
                 for (int i = 0; i < en.n; ++i) gp[i] = yg[i], up[i] = yu[i];
                 gg::mx_rows(ent_part(l, en, 0, X), gr, E, r0 - X * FFh, r1 - X * FFh, ap, en.n, gp);
@@ -12196,7 +12294,7 @@ struct Model::Impl {
         for (int X = 0; X < NH; ++X)
             f[X] = [&, X](int j) {
                 const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / DB] : j / DB)];
-                const int r0 = X * Eh + (j % DB) * RB, r1 = std::min(X * Eh + Eh, r0 + RB);
+                const int r0 = X * Eh + (j % DB) * RD, r1 = std::min(X * Eh + Eh, r0 + RD);
                 const void* hp[gg::kMxCpuMaxN];
                 float* yp[gg::kMxCpuMaxN];
                 for (int i = 0; i < en.n; ++i) {
@@ -19484,6 +19582,14 @@ struct Model::Impl {
             return v > 0 ? v : 3000.0;
         }();
 
+        // MAYA_DS4_PEER_VMM=1 (CUDA): each rank's receive rows and flags granted to its partner per allocation
+        // (cuMemSetAccess) - cudaDeviceEnablePeerAccess maps the partner's whole context, which fails where that is more
+        // than the BAR1 aperture (RTX 4090 D: 32 GiB against 45-48 GB a GPU); the transport and its sums are the same
+#if !defined(MAYA_USE_HIP)
+        const bool use_vmm = vmm::wanted();
+#else
+        const bool use_vmm = false;
+#endif
         for (Group& G : groups) {
             if (G.mem.size() != 2 || G.arb.nm != 2) continue;
             // Keep upstream's opt-in AR2 and the flow loader on their existing transports.
@@ -19492,11 +19598,21 @@ struct Model::Impl {
                 continue;
             }
             std::array<PeerAr, 2> a{};
+#if !defined(MAYA_USE_HIP)
+            std::array<vmm::Buf, 2> vrecv{}, vflags{};
+#endif
             auto release = [&] {
                 for (int m = 0; m < 2; ++m) {
                     cudaSetDevice(devs[(size_t) G.mem[m]].id);
-                    if (a[m].recv) hipFree(a[m].recv);
-                    if (a[m].flags) hipFree(a[m].flags);
+                    if (use_vmm) {
+#if !defined(MAYA_USE_HIP)
+                        vmm::release(vrecv[(size_t) m]);
+                        vmm::release(vflags[(size_t) m]);
+#endif
+                    } else {
+                        if (a[m].recv) hipFree(a[m].recv);
+                        if (a[m].flags) hipFree(a[m].flags);
+                    }
                     if (a[m].error) hipFree(a[m].error);
                     if (a[m].failure) hipFree(a[m].failure);
                     hipGetLastError();
@@ -19511,10 +19627,12 @@ struct Model::Impl {
                 int capable = 0;
                 ok = hipDeviceCanAccessPeer(&capable, d.id, peer) == hipSuccess && capable;
                 if (!ok) { why = "no peer access"; break; }
-                auto status = hipDeviceEnablePeerAccess(peer, 0);
-                ok = status == hipSuccess || status == hipErrorPeerAccessAlreadyEnabled;
-                if (!ok) { why = "peer access not enabled"; break; }
-                hipGetLastError(); // consume already-enabled status, if any
+                if (!use_vmm) {   // (VMM: the partner reaches only the two buffers granted below)
+                    auto status = hipDeviceEnablePeerAccess(peer, 0);
+                    ok = status == hipSuccess || status == hipErrorPeerAccessAlreadyEnabled;
+                    if (!ok) { why = "peer access not enabled"; break; }
+                    hipGetLastError(); // consume already-enabled status, if any
+                }
                 peer_ar_preload();  // (CUDA lazy loading: load before the first spinning launch)
                 int wall_clock_khz = 0;
                 ok = hipDeviceGetAttribute(&wall_clock_khz, hipDeviceAttributeWallClockRate, d.id) == hipSuccess &&
@@ -19541,12 +19659,25 @@ struct Model::Impl {
                     return v > 0 ? v : 60.0;
                 }();
                 a[m].timeout_ticks = uint64_t(double(wall_clock_khz) * 1000.0 * peer_timeout_s);
-                ok = hipExtMallocWithFlags((void**) &a[m].recv, 2 * a[m].stride * sizeof(float),
-                                           hipDeviceMallocUncached) == hipSuccess &&
-                     hipExtMallocWithFlags((void**) &a[m].flags,
-                                           2 * kPeerArBlocks * kPeerArFlagStride * sizeof(unsigned),
-                                           hipDeviceMallocUncached) == hipSuccess &&
-                     hipMalloc((void**) &a[m].error, sizeof(unsigned)) == hipSuccess &&
+                if (use_vmm) {
+#if !defined(MAYA_USE_HIP)
+                    std::string vw;
+                    ok = vmm::alloc(d.id, {peer}, 2 * a[m].stride * sizeof(float), vrecv[(size_t) m], vw) &&
+                         vmm::alloc(d.id, {peer}, 2 * kPeerArBlocks * kPeerArFlagStride * sizeof(unsigned),
+                                    vflags[(size_t) m], vw);
+                    if (!ok) { why = "MAYA_DS4_PEER_VMM: " + vw; break; }
+                    a[m].recv = (float*) vrecv[(size_t) m].ptr;
+                    a[m].flags = (unsigned*) vflags[(size_t) m].ptr;
+                    cudaSetDevice(d.id);
+#endif
+                } else {
+                    ok = hipExtMallocWithFlags((void**) &a[m].recv, 2 * a[m].stride * sizeof(float),
+                                               hipDeviceMallocUncached) == hipSuccess &&
+                         hipExtMallocWithFlags((void**) &a[m].flags,
+                                               2 * kPeerArBlocks * kPeerArFlagStride * sizeof(unsigned),
+                                               hipDeviceMallocUncached) == hipSuccess;
+                }
+                ok = ok && hipMalloc((void**) &a[m].error, sizeof(unsigned)) == hipSuccess &&
                      hipMalloc((void**) &a[m].failure, sizeof(PeerArFailure)) == hipSuccess;
                 if (ok) ok = hipMemset(a[m].flags, 0, 2 * kPeerArBlocks * kPeerArFlagStride * sizeof(unsigned)) == hipSuccess &&
                              hipMemset(a[m].error, 0, sizeof(unsigned)) == hipSuccess &&
@@ -19610,8 +19741,15 @@ struct Model::Impl {
             }
             for (int m = 0; m < 2; ++m) {
                 Dev& d = devs[(size_t) G.mem[m]];
-                d.allocs.push_back(a[m].recv);
-                d.allocs.push_back(a[m].flags);
+                if (use_vmm) {
+#if !defined(MAYA_USE_HIP)
+                    vmm_bufs.push_back(vrecv[(size_t) m]);   // (not cudaFree's: released with the process)
+                    vmm_bufs.push_back(vflags[(size_t) m]);
+#endif
+                } else {
+                    d.allocs.push_back(a[m].recv);
+                    d.allocs.push_back(a[m].flags);
+                }
                 d.allocs.push_back(a[m].error);
                 d.allocs.push_back(a[m].failure);
                 d.scratch += 2 * a[m].stride * sizeof(float) +
@@ -19619,9 +19757,10 @@ struct Model::Impl {
             }
             G.peer_arb = a;
             G.peer_arb_on = true;
-            std::fprintf(stderr, "ds4: exact peer prefill all-reduce enabled on GPU%d/GPU%d (%zu MiB/rank)\n",
+            std::fprintf(stderr, "ds4: exact peer prefill all-reduce enabled on GPU%d/GPU%d (%zu MiB/rank)%s\n",
                          devs[(size_t) G.mem[0]].id, devs[(size_t) G.mem[1]].id,
-                         (2 * a[0].stride * sizeof(float)) >> 20);
+                         (2 * a[0].stride * sizeof(float)) >> 20,
+                         use_vmm ? " - MAYA_DS4_PEER_VMM: granted per allocation, no context-wide peer access" : "");
         }
         cudaSetDevice(original_device);
         return true;
