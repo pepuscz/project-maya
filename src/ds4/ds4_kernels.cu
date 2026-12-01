@@ -2035,6 +2035,138 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_kernel(const float* __re
     ov[c] = o0 / den;
     ov[c + 1] = o1 / den;
 }
+// (DS4_ATTN_HEADS=<G>, the few-queries path: the rows decoded once a query into the scratch) G heads of one query a
+// block - each row's two 16-byte loads a lane serve all G heads' dots (the heads share the one KV head: 32 blocks of a
+// card re-read the same 640 rows a query at 3.8 TB/s, 335a), warp g runs head g's softmax.  Each head's arithmetic is
+// sparse_attn_kernel<true, 0>'s operation for operation (the dot's order, the warp's sum, the tile's softmax, the
+// rescale, the PV in row order): the same bits.  kSplit as sparse_attn_kernel's (blockIdx.z a share of the tiles, the
+// state per head into out for sparse_attn_merge_kernel - within rounding)
+template <int kG, bool kSplit>
+__global__ void __launch_bounds__(kThreads) sparse_attn_g_kernel(const float* __restrict__ q,
+                                                                 const uint16_t* __restrict__ win,
+                                                                 const uint16_t* __restrict__ ckv, int sel_stride,
+                                                                 AttnRows ar, const float* __restrict__ sink, int heads,
+                                                                 int d, float scale, float* __restrict__ out) {
+    pdl_wait();
+    pdl_trigger();
+    const int hg = blockIdx.x * kG, t = blockIdx.y;
+    int n_win, n_sel, w0;
+    if (ar.gen) {
+        const long long ta = ar.t0 + t, pa = ar.p0 + ta;
+        const long long first = max((long long) ar.win - ar.p0, ta + 1);
+        w0 = (int) first;
+        n_win = (int) (ar.win + ta - first + 1);
+        n_sel = ar.R > 0 ? (int) min((long long) ar.kcap, (pa + 1) / ar.R) : 0;
+    } else {
+        n_win = ar.nwin[t], n_sel = ar.nsel[t], w0 = ar.win0[t];
+    }
+    const uint16_t* wbase = win + (size_t) w0 * d;
+    __shared__ float qs[kG][512];
+    __shared__ float sc[kG][kAttTile];
+    __shared__ const uint16_t* rows[kAttTile];
+    __shared__ float m_run_s[kG], tile_scale_s[kG], den_s[kG];
+    for (int i = threadIdx.x; i < kG * d; i += blockDim.x)
+        qs[i / d][i % d] = q[((size_t) t * heads + hg + i / d) * d + i % d];
+    if (threadIdx.x < kG) {
+        m_run_s[threadIdx.x] = -1e30f;
+        den_s[threadIdx.x] = 0.0f;
+    }
+    __syncthreads();
+    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
+    float o0[kG], o1[kG];
+#pragma unroll
+    for (int g = 0; g < kG; ++g) o0[g] = o1[g] = 0.0f;
+    const int total = n_win + n_sel;
+    int ta0 = 0, ta1 = total;
+    if (kSplit) {
+        const int per = ((total + kAttTile - 1) / kAttTile + (int) gridDim.z - 1) / (int) gridDim.z;
+        ta0 = min(total, (int) blockIdx.z * per * kAttTile);
+        ta1 = min(total, ta0 + per * kAttTile);
+    }
+    for (int t0 = ta0; t0 < ta1; t0 += kAttTile) {
+        const int nt = min(kAttTile, ta1 - t0);
+        if (threadIdx.x < nt) {
+            const int j = t0 + threadIdx.x;
+            rows[threadIdx.x] = j < n_win ? wbase + (size_t) j * d : ckv + ((size_t) t * sel_stride + (j - n_win)) * d;
+        }
+        __syncthreads();
+        for (int jj = wp; jj < nt; jj += kThreads / 32) {
+            const uint16_t* rr = rows[jj];
+            const uint4 a = *(const uint4*) (rr + lane * 16);
+            const uint4 b = *(const uint4*) (rr + lane * 16 + 8);
+            const uint16_t* pa = (const uint16_t*) &a;
+            const uint16_t* pb = (const uint16_t*) &b;
+#pragma unroll
+            for (int g = 0; g < kG; ++g) {
+                float s = 0.0f;
+#pragma unroll
+                for (int x = 0; x < 8; ++x) s += qs[g][lane * 16 + x] * bf16f(pa[x]);
+#pragma unroll
+                for (int x = 0; x < 8; ++x) s += qs[g][lane * 16 + 8 + x] * bf16f(pb[x]);
+                s = warp_sum(s);
+                if (lane == 0) sc[g][jj] = s * scale;
+            }
+        }
+        __syncthreads();
+        if (wp < kG) {   // (warp g: head g's tile softmax, warp 0's code in sparse_attn_kernel)
+            const int g = wp;
+            float m = -INFINITY;
+            for (int j = lane; j < nt; j += 32) m = fmaxf(m, sc[g][j]);
+            m = warp_max(m);
+            const float m_old = m_run_s[g];
+            const float m_new = fmaxf(m_old, m);
+            float s = 0.0f;
+            for (int j = lane; j < nt; j += 32) {
+                const float p = expf(sc[g][j] - m_new);
+                sc[g][j] = p;
+                s += p;
+            }
+            s = warp_sum(s);
+            __syncwarp();
+            if (lane == 0) {
+                tile_scale_s[g] = expf(m_old - m_new);
+                den_s[g] = den_s[g] * tile_scale_s[g] + s;
+                m_run_s[g] = m_new;
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int g = 0; g < kG; ++g) {
+            const float cs = tile_scale_s[g];
+            o0[g] *= cs;
+            o1[g] *= cs;
+        }
+        const int c = threadIdx.x * 2;
+        for (int j = 0; j < nt; ++j) {
+            const uint32_t pr = *(const uint32_t*) (rows[j] + c);
+#pragma unroll
+            for (int g = 0; g < kG; ++g) {
+                o0[g] += sc[g][j] * bf16f((uint16_t) (pr & 0xffffu));
+                o1[g] += sc[g][j] * bf16f((uint16_t) (pr >> 16));
+            }
+        }
+        __syncthreads();
+    }
+    const int c = threadIdx.x * 2;
+#pragma unroll
+    for (int g = 0; g < kG; ++g) {
+        const int h = hg + g;
+        if (kSplit) {
+            float* pv = out + (((size_t) t * heads + h) * gridDim.z + blockIdx.z) * (size_t) (d + 2);
+            if (threadIdx.x == 0) {
+                pv[0] = m_run_s[g];
+                pv[1] = den_s[g];
+            }
+            pv[2 + c] = o0[g];
+            pv[2 + c + 1] = o1[g];
+        } else {
+            const float den = den_s[g] + expf(sink[h] - m_run_s[g]);
+            float* ov = out + ((size_t) t * heads + h) * d;
+            ov[c] = o0[g] / den;
+            ov[c + 1] = o1[g] / den;
+        }
+    }
+}
 // (DS4_ATTN_SPLIT) the S splits of a (head, query): M their largest max, den = sum den_s e^(m_s - M) + e^(sink - M),
 // out = sum o_s e^(m_s - M) / den - the one-block kernel's result within rounding (a split without rows: m -1e30,
 // den 0, outputs 0, a weight of 0)
@@ -5123,6 +5255,14 @@ static int attn_split_env() {
     }();
     return v;
 }
+static int attn_heads_env() {   // (DS4_ATTN_HEADS: 2, 4 or 8 heads a block, else 0)
+    static const int v = [] {
+        const char* e = std::getenv("DS4_ATTN_HEADS");
+        const int n = e != nullptr ? std::atoi(e) : 0;
+        return n == 2 || n == 4 || n == 8 ? n : 0;
+    }();
+    return v;
+}
 static int attn_pre_env() {
     static const int v = [] {
         const char* e = std::getenv("DS4_ATTN_PRE");
@@ -5201,8 +5341,27 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
         // DS4_ATTN_PRE=8 (opt-in, HIP): the loads-ahead kernel at any T (the same arithmetic).  DS4_ATTN_SPLIT=<S>
         // (opt-in, 2..8): each (head, query)'s tiles in S blocks, then a merge - a decode step's few blocks (heads x
         // T against an XTX's 96 multiprocessors) waited on their tiles one after another; within rounding
-        const int S = attn_split_env(), pre = attn_pre_env();
+        const int S = attn_split_env(), pre = attn_pre_env(), G = attn_heads_env();
         float* part = S >= 2 ? attn_split_part((size_t) T * (size_t) heads * (size_t) S * (size_t) (d + 2)) : nullptr;
+        if (G != 0 && heads % G == 0 && (S < 2 || part != nullptr)) {   // (DS4_ATTN_HEADS, with or without the split)
+            const unsigned z = part != nullptr ? (unsigned) S : 1u;
+            float* o = part != nullptr ? part : out;
+            auto go = [&](auto kern) {
+                pdl_launch(kern, dim3(heads / G, T, z), kThreads, 0, s, q, win, scr->rows, scr->cap, a, sink, heads, d,
+                           scale, o);
+            };
+            if (part != nullptr) {
+                if (G == 2) go(sparse_attn_g_kernel<2, true>);
+                else if (G == 4) go(sparse_attn_g_kernel<4, true>);
+                else go(sparse_attn_g_kernel<8, true>);
+                pdl_launch(sparse_attn_merge_kernel, dim3(heads, T), kThreads, 0, s, (const float*) part, S, sink, heads, d, out);
+            } else {
+                if (G == 2) go(sparse_attn_g_kernel<2, false>);
+                else if (G == 4) go(sparse_attn_g_kernel<4, false>);
+                else go(sparse_attn_g_kernel<8, false>);
+            }
+            return;
+        }
         if (part != nullptr) {
             if (pre == 8)
                 pdl_launch(sparse_attn_kernel<true, 8, true>, dim3(heads, T, S), kThreads, 0, s, q, win, scr->rows, nullptr,
