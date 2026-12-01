@@ -876,12 +876,24 @@ __global__ void __launch_bounds__(kThreads) gemv_f32_kernel(const TW* __restrict
 // W0's rows into y0, the rest W1's into y1 - each row gemv_f32_kernel's code (a warp a row, a lane's float4s c = lane +
 // 32 j in order, fmaf, the warp's sum), so each row's bits.  The old kernel stays as it is: route_fuse_check
 // (ds4_model.cu) compares the two
+// (DS4_X_EARLY) a block past the dots' copies kThreads float4s of x's row t into the request (host memory): the copy
+// beside the router's dots in the same launch, so route_pair no longer stores x after its routing (the same bytes)
+__device__ __forceinline__ void x_copy_block(const float* __restrict__ x, int k, int t, float* xdst, size_t xpitch,
+                                             int chunk) {
+    const int i = chunk * kThreads + (int) threadIdx.x;
+    if (i < k / 4) ((float4*) (xdst + (size_t) t * xpitch))[i] = ((const float4*) (x + (size_t) t * k))[i];
+}
 template <typename TW>
 __global__ void __launch_bounds__(kThreads) gemv_f32_pair_kernel(const TW* __restrict__ W0, int n0,
                                                                  float* __restrict__ y0, const TW* __restrict__ W1,
                                                                  int n1, float* __restrict__ y1,
-                                                                 const float* __restrict__ x, int k) {
+                                                                 const float* __restrict__ x, int k,
+                                                                 float* xdst = nullptr, size_t xpitch = 0) {
     const int b0 = (n0 + kThreads / 32 - 1) / (kThreads / 32);
+    if (xdst != nullptr && (int) blockIdx.x >= b0 + (n1 + kThreads / 32 - 1) / (kThreads / 32)) {
+        x_copy_block(x, k, 0, xdst, xpitch, (int) blockIdx.x - b0 - (n1 + kThreads / 32 - 1) / (kThreads / 32));
+        return;
+    }
     const bool second = (int) blockIdx.x >= b0;
     const TW* W = second ? W1 : W0;
     const int n = second ? n1 : n0;
@@ -899,8 +911,13 @@ template <typename TW>
 __global__ void __launch_bounds__(kThreads) gemv_f32_pair_tok_kernel(const TW* __restrict__ W0, int n0,
                                                                      float* __restrict__ y0, const TW* __restrict__ W1,
                                                                      int n1, float* __restrict__ y1,
-                                                                     const float* __restrict__ x, int k, int ldy) {
+                                                                     const float* __restrict__ x, int k, int ldy,
+                                                                     float* xdst = nullptr, size_t xpitch = 0) {
     const int b0 = (n0 + kThreads / 32 - 1) / (kThreads / 32);
+    if (xdst != nullptr && (int) blockIdx.x >= b0 + (n1 + kThreads / 32 - 1) / (kThreads / 32)) {
+        x_copy_block(x, k, (int) blockIdx.y, xdst, xpitch, (int) blockIdx.x - b0 - (n1 + kThreads / 32 - 1) / (kThreads / 32));
+        return;
+    }
     const bool second = (int) blockIdx.x >= b0;
     const TW* W = second ? W1 : W0;
     const int n = second ? n1 : n0;
@@ -4376,7 +4393,7 @@ void route_ahead(const float* logits, const float* bias, int n, int m, int T, Re
     if (req != nullptr && m > 0 && T > 0 && n <= 1024 && off + m <= kAhead)
         pdl_launch(route_ahead_kernel, T, 512, 0, s, logits, bias, n, m, req, off);
 }
-bool route_pair(const RoutePair& a, cudaStream_t s, cudaEvent_t x_done) {
+bool route_pair(const RoutePair& a, cudaStream_t s) {
     if (a.req == nullptr || a.n < 1 || a.n > 1024 || a.k < 1 || a.k > kPicks || a.a_n < 1 || a.a_n > 1024 || a.m < 1 ||
         a.off < 0 || a.off + a.m > kAhead || a.dim < 1 || a.dim > kMaxDim || a.T < 1 || a.T > kWin)
         return false;
@@ -4390,7 +4407,6 @@ bool route_pair(const RoutePair& a, cudaStream_t s, cudaEvent_t x_done) {
     b.warp_topk = warp_env;
     route_pair_kernel<<<dim3(2, (unsigned) b.T), 512, 0, s>>>(b);
     if (cudaGetLastError() != cudaSuccess) return false;   // (a routing that did not go in is never published)
-    if (x_done != nullptr && cudaStreamWaitEvent(s, x_done, 0) != cudaSuccess) return false;   // (DS4_X_EARLY's copy)
     publish_kernel<<<1, 1, 0, s>>>(a.req, a.T, a.seq, a.na0, a.na1, nullptr, nullptr, nullptr);
     return cudaGetLastError() == cudaSuccess;
 }
@@ -4694,13 +4710,23 @@ static int router_rows_env() {
 }
 template <typename TW>
 static bool gemv_f32_pair_t(const TW* W0, int n0, float* y0, const TW* W1, int n1, float* y1, const float* x, int k,
-                            cudaStream_t s, int T, int ldy) {
+                            cudaStream_t s, int T, int ldy, float* xdst = nullptr, size_t xpitch = 0,
+                            bool* x_copied = nullptr) {
+    if (x_copied != nullptr) *x_copied = false;
     if (n0 < 1 || n1 < 1 || k < 4 || k % 4 != 0 || T < 1 || T > kWin || (T > 1 && ldy < std::max(n0, n1)))
         return false;
     const int b0 = (int) cdiv(n0, kThreads / 32), b1 = (int) cdiv(n1, kThreads / 32);
-    if (T == 1) gemv_f32_pair_kernel<TW><<<b0 + b1, kThreads, 0, s>>>(W0, n0, y0, W1, n1, y1, x, k);
+    // (DS4_X_EARLY: x's rows into xdst by extra blocks; 16-byte rows only)
+    const bool xc = xdst != nullptr && ((uintptr_t) xdst & 15u) == 0 && xpitch % 4 == 0 && ((uintptr_t) x & 15u) == 0 &&
+                    (T == 1 || router_rows_env() == 0 || router_rows_env() == 2);
+    const int bx = xc ? (int) cdiv(k / 4, kThreads) : 0;
+    if (x_copied != nullptr) *x_copied = xc;
+    if (T == 1)
+        gemv_f32_pair_kernel<TW><<<b0 + b1 + bx, kThreads, 0, s>>>(W0, n0, y0, W1, n1, y1, x, k, xc ? xdst : nullptr,
+                                                                   xpitch);
     else if (router_rows_env() == 0 || router_rows_env() == 2)   // (DS4_ROUTER_ROWS 2 / 0: T <= kWin here)
-        gemv_f32_pair_tok_kernel<TW><<<dim3(b0 + b1, T), kThreads, 0, s>>>(W0, n0, y0, W1, n1, y1, x, k, ldy);
+        gemv_f32_pair_tok_kernel<TW><<<dim3(b0 + b1 + bx, T), kThreads, 0, s>>>(W0, n0, y0, W1, n1, y1, x, k, ldy,
+                                                                                xc ? xdst : nullptr, xpitch);
     else   // (=2, a window's rows)
         gemv_f32_pair_rows_kernel<TW><<<dim3(b0 + b1, cdiv(T, kGemvT)), kThreads, 0, s>>>(W0, n0, y0, W1, n1, y1, x, k,
                                                                                           T, ldy);
@@ -4721,8 +4747,8 @@ static void gemv_f32_t(const TW* W, const float* x, int n, int k, int T, float* 
                    T, y, ldy);
 }
 bool gemv_f32_pair(const float* W0, int n0, float* y0, const float* W1, int n1, float* y1, const float* x, int k,
-                   cudaStream_t s, int T, int ldy) {
-    return gemv_f32_pair_t(W0, n0, y0, W1, n1, y1, x, k, s, T, ldy);
+                   cudaStream_t s, int T, int ldy, float* xdst, size_t xpitch, bool* x_copied) {
+    return gemv_f32_pair_t(W0, n0, y0, W1, n1, y1, x, k, s, T, ldy, xdst, xpitch, x_copied);
 }
 void gemv_f32(const float* W, const float* x, int n, int k, int T, float* y, int ldy, cudaStream_t s) {
     gemv_f32_t(W, x, n, k, T, y, ldy, s);
@@ -4732,10 +4758,11 @@ void gemv_f32(GateW W, const float* x, int n, int k, int T, float* y, int ldy, c
     else gemv_f32_t(W.f, x, n, k, T, y, ldy, s);
 }
 bool gemv_f32_pair(GateW W0, int n0, float* y0, GateW W1, int n1, float* y1, const float* x, int k, cudaStream_t s,
-                   int T, int ldy) {
+                   int T, int ldy, float* xdst, size_t xpitch, bool* x_copied) {
+    if (x_copied != nullptr) *x_copied = false;
     if ((W0.h != nullptr) == (W1.h != nullptr))
-        return W0.h != nullptr ? gemv_f32_pair_t(W0.h, n0, y0, W1.h, n1, y1, x, k, s, T, ldy)
-                               : gemv_f32_pair_t(W0.f, n0, y0, W1.f, n1, y1, x, k, s, T, ldy);
+        return W0.h != nullptr ? gemv_f32_pair_t(W0.h, n0, y0, W1.h, n1, y1, x, k, s, T, ldy, xdst, xpitch, x_copied)
+                               : gemv_f32_pair_t(W0.f, n0, y0, W1.f, n1, y1, x, k, s, T, ldy, xdst, xpitch, x_copied);
     // (one router BF16, the other F32: each its own launch - a row's code and so its bits are the pair's)
     if (n0 < 1 || n1 < 1 || k < 4 || k % 4 != 0 || T < 1 || T > kWin || (T > 1 && ldy < std::max(n0, n1)))
         return false;
