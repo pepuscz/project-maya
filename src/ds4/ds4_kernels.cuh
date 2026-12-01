@@ -110,6 +110,23 @@ struct HcFuse {
 /// T rows (DS4_HC_FUSE=2: a decode window's): row t's at hc_split's / hc_pre_norm's / q8's strides - mixes + 32 t,
 /// pre / post / pre_copy + 8 t, comb + 64 t, h + hc dim t, mix + 8 t, x / q + dim t, qd + dim / 32 t
 void hc_split_pre_norm(const HcFuse& a, cudaStream_t s, int T = 1);
+/// (DS4_HC_TAIL) hc_post, then hc_mix on its output, then hc_split_pre_norm (f) in one launch - a layer's three
+/// launches between a sublayer's all-reduce and the next sublayer's GEMVs.  Block m < n_mix is hc_mix_kernel's block m
+/// (its 256-thread code, the other threads adding 0 to its sums), reading h as hc_post computes it - the same
+/// expression, so the same bits - instead of from memory; the row's block that ends its mixes last (a count a row in
+/// cnt, set back to 0 by it) then runs hc_split_pre_norm's split warp on them.  Block n_mix is hc_split_pre_norm's
+/// norm block (1024 threads), the h it reads computed the same way and stored to out (hc_post's output) as it goes.
+/// f.mixes = the mixes' rows (32 apart), f.h = out; f.mix (the lagged pre) and pre_copy not f.pre; hc 4, n_mix <= 32.
+struct HcTail {
+    const float *y = nullptr, *res = nullptr, *post = nullptr, *comb = nullptr;
+    float* out = nullptr;
+    const float* fn = nullptr;
+    int n_mix = 0;
+    float mix_eps = 0.0f;
+    unsigned* cnt = nullptr;
+    HcFuse f;
+};
+void hc_tail(const HcTail& a, cudaStream_t s, int T);
 /// Abliteration: y[t] -= scale * r (r . y[t]) for each of the T rows (r unit length, [dim]).
 void project_out(float* y, const float* r, float scale, int dim, int T, cudaStream_t s);
 /// A chunk's hc_mix: the dots of each row with the n_mix weights already in mixes (a GEMM's, rows 32 apart), times

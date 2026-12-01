@@ -618,6 +618,128 @@ __global__ void __launch_bounds__(1024) hc_split_pre_norm_kernel(const HcFuse a)
     if (on) comb[lane] = c;
 }
 
+// (DS4_HC_TAIL) element i of row t's hc_post output: hc_post_kernel's statements as they are (the same bits)
+__device__ __forceinline__ float hc_tail_h(const HcTail& a, size_t t, int i) {
+    const int dim = a.f.dim, hc = a.f.hc;
+    const int k = i / dim, e = i - k * dim;
+    const float* r = a.res + t * hc * dim;
+    float v = a.post[t * 8 + k] * a.y[t * dim + e];
+    for (int j = 0; j < hc; ++j) v += a.comb[t * 64 + j * hc + k] * r[(size_t) j * dim + e];
+    return v;
+}
+// (DS4_HC_TAIL) hc_post + hc_mix + hc_split_pre_norm in one launch (ds4_kernels.cuh); grid (n_mix + 1, T), 1024
+// threads; hc_tail_check (ds4_model.cu) compares it with the three launches byte for byte at load
+__global__ void __launch_bounds__(1024) hc_tail_kernel(const HcTail a) {
+    pdl_wait();
+    pdl_trigger();
+    const size_t t = blockIdx.y;
+    const HcFuse& f = a.f;
+    const int dim = f.dim, hc = f.hc, hcdim = hc * dim;
+    if ((int) blockIdx.x == a.n_mix) {   // hc_split_pre_norm's norm block, h computed (and stored) as it is read
+        const float* mix = f.mix + 8 * t;
+        float* out = a.out + t * (size_t) hcdim;
+        float* x = f.x + t * (size_t) dim;
+        int8_t* q = f.q != nullptr ? f.q + t * (size_t) dim : nullptr;
+        float* qd = f.qd != nullptr ? f.qd + t * (size_t) (dim / 32) : nullptr;
+        float r[8];
+        float ss = 0.0f;
+        int n = 0;
+        for (int e = threadIdx.x; e < dim; e += blockDim.x, ++n) {
+            float v = 0.0f;
+            for (int s = 0; s < hc; ++s) {
+                const float hv = hc_tail_h(a, t, s * dim + e);
+                out[(size_t) s * dim + e] = hv;
+                v += mix[s] * hv;
+            }
+            r[n] = v;
+            ss += v * v;
+        }
+        const float inv = rsqrtf(block_sum(ss) / (float) dim + f.eps);
+        n = 0;
+        for (int e = threadIdx.x; e < dim; e += blockDim.x, ++n) {
+            const float v = f.w != nullptr ? r[n] * inv * f.w[e] : r[n];
+            x[e] = v;
+            if (q == nullptr) continue;
+            float am = fabsf(v);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+            const float sc = am / 127.0f;
+            q[e] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
+            if ((threadIdx.x & 31) == 0) qd[e / 32] = sc;
+        }
+        return;
+    }
+    // hc_mix_kernel's block m (hc_mix_value: kThreads threads; the rest add 0 to block_sum's warps, whose sums of
+    // zeros are the 0 its unused lanes read - the same total)
+    __shared__ unsigned last;
+    __shared__ float mx[32];
+    const int m = blockIdx.x;
+    float acc = 0.0f, sq = 0.0f;
+    if (threadIdx.x < kThreads) {
+        const float* w = a.fn + (size_t) m * hcdim;
+        for (int k = threadIdx.x * 4; k < hcdim; k += kThreads * 4) {
+            const float4 hv = make_float4(hc_tail_h(a, t, k), hc_tail_h(a, t, k + 1), hc_tail_h(a, t, k + 2),
+                                          hc_tail_h(a, t, k + 3));
+            const float4 wv = *(const float4*) (w + k);
+            acc += hv.x * wv.x + hv.y * wv.y + hv.z * wv.z + hv.w * wv.w;
+            sq += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
+        }
+    }
+    acc = block_sum(acc);
+    sq = block_sum(sq);
+    const float v = acc * rsqrtf(sq / (float) hcdim + a.mix_eps);
+    float* mixes = (float*) f.mixes;
+    if (threadIdx.x == 0) {
+        mixes[t * 32 + m] = v;
+        __threadfence();   // (the mix stored before the count says so)
+        last = atomicAdd(a.cnt + t, 1u) == (unsigned) a.n_mix - 1 ? 1u : 0u;
+    }
+    __syncthreads();
+    if (last == 0u || threadIdx.x >= 32) return;
+    __threadfence();
+    const int lane = threadIdx.x;
+    mx[lane] = lane < a.n_mix ? ld_fresh(mixes + t * 32 + lane) : 0.0f;
+    __syncwarp();
+    if (lane == 0) a.cnt[t] = 0u;   // (every mix block of the row has counted: the next launch finds 0)
+    // hc_split_pre_norm's split warp, on mx
+    float* pre = f.pre + 8 * t;
+    float* post = f.post + 8 * t;
+    float* comb = f.comb + 64 * t;
+    float* pre_copy = f.pre_copy != nullptr ? f.pre_copy + 8 * t : nullptr;
+    const float eps = f.hc_eps;
+    float pv = 0.0f;
+    if (lane < hc) {
+        pv = 1.0f / (1.0f + expf(-(mx[lane] * f.scale[0] + f.base[lane]))) + eps;
+        pre[lane] = pv;
+        post[lane] = 2.0f / (1.0f + expf(-(mx[hc + lane] * f.scale[1] + f.base[hc + lane])));
+    }
+    if (pre_copy != nullptr && lane < 8) {
+        if (lane < hc) pre_copy[lane] = pv;
+        else ((uint32_t*) pre_copy)[lane] = ((const uint32_t*) pre)[lane];
+    }
+    const bool on = lane < 16;
+    float c = on ? mx[8 + lane] * f.scale[2] + f.base[8 + lane] : -FLT_MAX;
+    auto row_sum = [&](float u) {
+        u += __shfl_xor_sync(0xffffffffu, u, 1);
+        return u + __shfl_xor_sync(0xffffffffu, u, 2);
+    };
+    auto col_sum = [&](float u) {
+        u += __shfl_xor_sync(0xffffffffu, u, 4);
+        return u + __shfl_xor_sync(0xffffffffu, u, 8);
+    };
+    float mm = fmaxf(c, __shfl_xor_sync(0xffffffffu, c, 1));
+    mm = fmaxf(mm, __shfl_xor_sync(0xffffffffu, mm, 2));
+    c = on ? expf(c - mm) : 0.0f;
+    c = c / row_sum(c) + eps;
+    c = on ? c : 0.0f;
+    c = c / (col_sum(c) + eps);
+    for (int it = 1; it < f.iters; ++it) {
+        c = c / (row_sum(c) + eps);
+        c = c / (col_sum(c) + eps);
+    }
+    if (on) comb[lane] = c;
+}
+
 // ---------------------------------------------------------------- gemv over F16 weights, a warp a row
 __global__ void __launch_bounds__(kThreads) gemv_f16_kernel(const uint16_t* __restrict__ W, const float* __restrict__ x,
                                                             int n, int k, float alpha, float* __restrict__ y) {
@@ -4133,6 +4255,9 @@ bool hc_mix_rows(const float* h, const float* fn, int hcdim, int n_mix, int T, f
 }
 void hc_split_pre_norm(const HcFuse& a, cudaStream_t s, int T) {
     hc_split_pre_norm_kernel<<<dim3(2, (unsigned) std::max(1, T)), 1024, 0, s>>>(a);
+}
+void hc_tail(const HcTail& a, cudaStream_t s, int T) {
+    if (T > 0) pdl_launch(hc_tail_kernel, dim3(a.n_mix + 1, T), 1024, 0, s, a);
 }
 void engram_dequant_tok(const uint8_t* src, size_t per, int cols, int T, int hd, float* out, cudaStream_t s, int fmt) {
     if (T > 0) pdl_launch(engram_dequant_tok_kernel, T * cols, kThreads, 0, s, src, per, cols, hd, out, fmt);
