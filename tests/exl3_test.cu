@@ -2517,6 +2517,151 @@ void bench_mv() {
     std::printf("  bench mv: %.3f ms a layer's token (x40 for the model)\n", tot_us / 1000.0);
 }
 
+// --bench-mv-chain: a decode window's dense GEMVs as one card of the tensor-parallel pair runs them in the engine - its
+// part of each matrix (wq_a, wkv whole; wq_b, the shared expert's w1 / w3 by output halves; wo_a's 4 of 8 groups,
+// wo_b and the shared expert's w2 by input halves: ~64 MB a layer at 6 bits) in the engine's six calls a layer, back to
+// back on one stream - with BENCH_MVC_LAYERS (default 40) layers' distinct weights, so each call reads its matrix from
+// VRAM as the engine's do (40 x 64 MB is past the 96 MB Infinity Cache), and with one layer's weights repeated (what
+// --bench-mv measures: from the cache).  BENCH_MVC_ROWS (default 1,2,3,4,6) activations a call; DS4_EXL3_NT as the
+// engine reads it.  Prints us a call and GB/s a shape (its call chained over the layers) and us a layer for the six.
+void bench_mv_chain() {
+    auto env_int = [](const char* n, int d) {
+        const char* v = std::getenv(n);
+        return v != nullptr && *v ? std::atoi(v) : d;
+    };
+    const int L = std::max(2, env_int("BENCH_MVC_LAYERS", 40)), passes = std::max(1, env_int("BENCH_MVC_ITERS", 20));
+    std::vector<int> rows_list = {1, 2, 3, 4, 6};
+    if (const char* v = std::getenv("BENCH_MVC_ROWS")) {
+        rows_list.clear();
+        for (const char* q = v; *q;) {
+            rows_list.push_back(std::atoi(q));
+            while (*q && *q != ',') ++q;
+            if (*q == ',') ++q;
+        }
+    }
+    struct Shape { const char* name; int k, n; };
+    // calls a layer: {wq_a, wkv} | wq_b | wo_a x 4 | wo_b | {sh_w1, sh_w3} | sh_w2
+    const Shape S[] = {{"wq_a", 5120, 1280}, {"wkv", 5120, 512},   {"wq_b", 1280, 16384}, {"wo_a", 4096, 1024},
+                       {"wo_b", 4096, 5120}, {"sh_w1", 5120, 1152}, {"sh_w3", 5120, 1152}, {"sh_w2", 1152, 5120}};
+    struct Call { const char* name; std::vector<int> jobs; };   // (shape indices; wo_a's 4 groups are shape 3 four times)
+    const std::vector<Call> calls = {{"wq_a+wkv", {0, 1}}, {"wq_b", {2}}, {"wo_a x4", {3, 3, 3, 3}},
+                                     {"wo_b", {4}}, {"sh_w1+w3", {5, 6}}, {"sh_w2", {7}}};
+    const int k2 = 12, cb = 2;
+    const int nsh = (int) (sizeof(S) / sizeof(S[0]));
+    std::vector<HostMat> hm;
+    for (const Shape& sh : S) hm.push_back(make_mat(sh.k, sh.n, k2, cb));
+    // L layers' copies of every matrix (wo_a: 4 a layer)
+    struct Dev { uint32_t* tr; uint16_t *suh, *svh; ex::Mat m; };
+    std::vector<std::vector<std::vector<Dev>>> W(L);   // [layer][call][job]
+    size_t layer_bytes = 0;
+    for (const Call& c : calls)
+        for (int j : c.jobs) layer_bytes += hm[(size_t) j].tr.size() * 4;
+    for (int l = 0; l < L; ++l) {
+        W[(size_t) l].resize(calls.size());
+        for (size_t ci = 0; ci < calls.size(); ++ci)
+            for (int j : calls[ci].jobs) {
+                Dev dv{dev_copy(hm[(size_t) j].tr), dev_copy(hm[(size_t) j].suh), dev_copy(hm[(size_t) j].svh), {}};
+                dv.m.trellis = dv.tr;
+                dv.m.suh = dv.suh;
+                dv.m.svh = dv.svh;
+                dv.m.k = S[j].k;
+                dv.m.n = S[j].n;
+                dv.m.k2 = k2;
+                dv.m.cb = cb;
+                W[(size_t) l][ci].push_back(dv);
+            }
+    }
+    const int maxr = *std::max_element(rows_list.begin(), rows_list.end());
+    int maxk = 0, maxn = 0;
+    for (const Shape& sh : S) {
+        maxk = std::max(maxk, sh.k);
+        maxn = std::max(maxn, sh.n);
+    }
+    float* d_x = dev_copy(rand_x(maxk * maxr * 4, 2.0f));
+    float* d_y = nullptr;
+    CK(cudaMalloc(&d_y, (size_t) maxn * maxr * 4 * sizeof(float)));
+    const char* nt = std::getenv("DS4_EXL3_NT");
+    std::printf("  bench mv chain: %d layers, %.1f MB a layer's six calls (one card's part), DS4_EXL3_NT=%s, %d passes\n",
+                L, layer_bytes / 1e6, nt ? nt : "unset", passes);
+    cudaEvent_t a, b;
+    cudaEventCreate(&a);
+    cudaEventCreate(&b);
+    for (const int R : rows_list) {
+        // the jobs of call ci of layer l, R activations each
+        auto jobs_of = [&](int l, size_t ci, ex::MvJob* jb) {
+            int nj = 0, at = 0;
+            for (Dev& dv : W[(size_t) l][ci]) {
+                ex::MvJob& j = jb[nj++];
+                j = ex::MvJob{};
+                j.m = &dv.m;
+                j.xf = d_x;
+                j.xf_cs = (size_t) dv.m.k * sizeof(float);
+                j.y = d_y + (size_t) at * R;
+                j.y_cs = (size_t) dv.m.n * sizeof(float);
+                j.ncol = R;
+                j.alpha = 1.0f;
+                at += dv.m.n;
+            }
+            return nj;
+        };
+        auto run = [&](auto&& body) {   // us a pass, median of `passes`
+            body();
+            CK(cudaDeviceSynchronize());
+            std::vector<float> t;
+            for (int p = 0; p < passes; ++p) {
+                cudaEventRecord(a, 0);
+                body();
+                cudaEventRecord(b, 0);
+                cudaEventSynchronize(b);
+                float ms = 0;
+                cudaEventElapsedTime(&ms, a, b);
+                t.push_back(1000.0f * ms);
+            }
+            std::sort(t.begin(), t.end());
+            return (double) t[t.size() / 2];
+        };
+        ex::MvJob jb[ex::kMaxMvJobs];
+        // the six calls a layer over L layers (cold)
+        const double chain = run([&] {
+            for (int l = 0; l < L; ++l)
+                for (size_t ci = 0; ci < calls.size(); ++ci) {
+                    const int nj = jobs_of(l, ci, jb);
+                    if (!ex::mv(jb, nj, 0)) std::abort();
+                }
+        });
+        std::printf("  mvc rows %d: six calls %7.1f us a layer (%5.0f GB/s), %d layers cold\n", R, chain / L,
+                    layer_bytes / (chain / L) / 1e3, L);
+        for (size_t ci = 0; ci < calls.size(); ++ci) {
+            size_t cbytes = 0;
+            for (int j : calls[ci].jobs) cbytes += hm[(size_t) j].tr.size() * 4;
+            const double cold = run([&] {
+                for (int l = 0; l < L; ++l) {
+                    const int nj = jobs_of(l, ci, jb);
+                    if (!ex::mv(jb, nj, 0)) std::abort();
+                }
+            });
+            const double warm = run([&] {
+                for (int l = 0; l < L; ++l) {
+                    const int nj = jobs_of(0, ci, jb);
+                    if (!ex::mv(jb, nj, 0)) std::abort();
+                }
+            });
+            std::printf("    %-9s %5.1f MB  cold %6.1f us %5.0f GB/s   cached %6.1f us %5.0f GB/s\n", calls[ci].name,
+                        cbytes / 1e6, cold / L, cbytes / (cold / L) / 1e3, warm / L, cbytes / (warm / L) / 1e3);
+        }
+    }
+    for (auto& lw : W)
+        for (auto& cw : lw)
+            for (Dev& dv : cw) {
+                cudaFree(dv.tr);
+                cudaFree(dv.suh);
+                cudaFree(dv.svh);
+            }
+    cudaFree(d_x);
+    cudaFree(d_y);
+    (void) nsh;
+}
+
 // --bench-set: a prompt chunk's routed experts on one tensor-parallel member at DeepSeek-V4.1's geometry (5120 -> its
 // 1152 of 2304 -> 5120, mul1, K 2 and 2.5 as turboderp's 2.25 bpw): BENCH_SET_EXPERTS (default 16) experts of
 // BENCH_SET_ROWS rows each (default 256: a 16K chunk's 6 of 384), set_gate_up + set_down - the ms a call, the us an
@@ -2625,6 +2770,10 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && std::string(argv[1]) == "--bench-mv") {
         bench_mv();
+        return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "--bench-mv-chain") {
+        bench_mv_chain();
         return 0;
     }
     if (argc > 1 && std::string(argv[1]) == "--bench-win") {
