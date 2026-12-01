@@ -615,6 +615,10 @@ struct Dev {
     // lagged pre): their stream, the stream's go (st -> st2) and its done (st2 -> st)
     cudaStream_t st2 = nullptr;
     cudaEvent_t hc_go = nullptr, hc_done = nullptr;
+    // (DS4_ATTN_QS) q's wq_b and rotation on st2 beside the KV rows, the compressor and the indexer on st: st -> st2
+    // after q's norm, st2 -> st before the sparse attention (qs_wait: a fork attn_core still joins)
+    cudaEvent_t qs_go = nullptr, qs_done = nullptr;
+    bool qs_wait = false;
     unsigned* hc_cnt = nullptr;   // (DS4_HC_MIX_SPLIT) hc_mix_split's counters: kWin for st, then kWin for st2
     // (DS4_ATTN_PF) wait_seq_pf's stop word and sink (2 words), its launches' count (each launch's token) and its read
     // ahead's blocks
@@ -1472,6 +1476,10 @@ struct Model::Impl {
     // (it only reads).  pf_sets[il][mi]: layer il's member mi's set (the next layer's member mi), empty: none
     int attn_pf = 0;
     std::vector<std::vector<PfSet>> pf_sets;
+    // DS4_ATTN_QS=1: a decode window's q - wq_b and its rotation, after q's norm - on the device's second stream (st2)
+    // beside the KV rows, the compressor and the indexer, which read q's low rank but not q; the sparse attention waits
+    // for both.  The same kernels on the same inputs: the same results (each stream its own GEMV scratch)
+    bool attn_qs = false;
     // (DS4_HC_FUSE) whether the fused split rounds x to int8 for the GEMVs after it: a GGUF's, whose q8 GEMVs take the
     // rows (PreQ8).  An EXL3 pack's GEMVs take x as F32, so there the fused launch writes x alone: the split, the norm
     // and the pre copy in one launch instead of three, the same bits (hc_fuse_check compares them, without the GEMVs)
@@ -3798,6 +3806,8 @@ struct Model::Impl {
             CK(cudaStreamCreateWithPriority(&d.st2, cudaStreamNonBlocking, greatest));
             CK(cudaEventCreateWithFlags(&d.hc_go, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&d.hc_done, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&d.qs_go, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&d.qs_done, cudaEventDisableTiming));
             {   // what other programs hold on it (this process: its context only, so far) - the plan below works around
                 // it, so the experts it would have held go to the CPU lane: said loudly, not only in the placement lines
                 size_t fr = 0, tot = 0;
@@ -3899,6 +3909,13 @@ struct Model::Impl {
                 err = "DS4_ATTN_PF needs DS4_MOE_LATE_PART=1";
                 return false;
             }
+        }
+        if (const char* v = ds4_env("DS4_ATTN_QS")) {   // (MAYA_DS4_ATTN_QS)
+            if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
+                err = std::string("DS4_ATTN_QS=") + v + ": 1 or 0";
+                return false;
+            }
+            attn_qs = std::strcmp(v, "1") == 0;
         }
         if (const char* v = ds4_env("DS4_HC_MIX_SPLIT")) {   // (MAYA_DS4_HC_MIX_SPLIT)
             if (std::strcmp(v, "1") != 0 && std::strcmp(v, "2") != 0 && std::strcmp(v, "0") != 0) {
@@ -5217,6 +5234,17 @@ struct Model::Impl {
             if (hc_msn_on && !(hc_msn_check(err, 1) && hc_msn_check(err, 3) && hc_msn_check(err, kWin)))
                 return false;   // (DS4_HC_MSN: no request yet)
             if (attn_pf != 0 && !pf_build(err)) return false;   // (DS4_ATTN_PF)
+            if (attn_qs) {   // (DS4_ATTN_QS: st2's GEMV scratch now - no allocation inside a request)
+                for (Dev& d : devs) {
+                    cudaSetDevice(d.id);
+                    if (!x3::prepare(d.st2) || (pk.gguf && !gg::prepare(d.st2))) {
+                        err = "DS4_ATTN_QS: the second stream's GEMV scratch did not allocate";
+                        return false;
+                    }
+                }
+                std::fprintf(stderr, "ds4: a decode window's q (wq_b and its rotation) on a second stream beside the KV "
+                                     "rows, the compressor and the indexer (DS4_ATTN_QS=1)\n");
+            }
             if (route_fuse && !route_fuse_check(err)) return false;   // (no request yet)
             if (ds4_env("DS4_ROUTER_CHECK") != nullptr && std::atoi(ds4_env("DS4_ROUTER_CHECK")) != 0 && !router_check(err))
                 return false;   // (MAYA_DS4_ROUTER_CHECK=1: at load, no request yet)
@@ -23651,6 +23679,10 @@ struct Model::Impl {
             ckv_fmt = kKvBf16;
             iota_rows(topk_r, T, T, (int) topk_stride(), s);
         }
+        if (d.qs_wait) {   // (DS4_ATTN_QS: q from st2)
+            CK(cudaStreamWaitEvent(s, d.qs_done, 0));
+            d.qs_wait = false;
+        }
         if (NHL > 0) {
             sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, HD, T,
                         1.0f / std::sqrt((float) HD), o_r, s, ckv_fmt, 0, &d.attn_scr);
@@ -23951,15 +23983,30 @@ struct Model::Impl {
             qrp.rows = T;
         }
         finish(d.qr, T, g.q_lora, g.q_lora, fq, s);
+        // (DS4_ATTN_QS: q on st2 beside attn_core's KV rows, compressor and indexer - one sequence's window, st2 free)
+        const bool qs = attn_qs && NHL > 0 && wp.nrow == 0 && !hs && T <= kWin;
         if (NHL > 0) {
+            cudaStream_t qst = s;
+            if (qs) {
+                CK(cudaEventRecord(d.qs_go, s));
+                CK(cudaStreamWaitEvent(d.st2, d.qs_go, 0));
+                qst = d.st2;
+            }
             x3::MvJob jb = job(l.wq_b, d.qr, d.q, T, g.q_lora, HQ);
-            if (!mv_n(d, &jb, 1, err, qr8 ? &qrp : nullptr)) return false;
+            if (!mv_any(&jb, 1, qst, qr8 ? &qrp : nullptr)) {
+                err = "exl3 mv failed";
+                return false;
+            }
             Finish fr;
             fr.rd = g.rd;
             fr.pos = (int) p0;
             fr.vpp = NHL;
             fr.freqs = freqs;
-            if (wp.nrow == 0) finish(d.q, T * NHL, HD, HD, fr, s);
+            if (qs) {
+                finish(d.q, T * NHL, HD, HD, fr, qst);
+                CK(cudaEventRecord(d.qs_done, d.st2));
+                d.qs_wait = true;   // (attn_core's sparse attention waits for it)
+            } else if (wp.nrow == 0) finish(d.q, T * NHL, HD, HD, fr, s);
             else if (ma) {   // (DS4_MULTI_ATTN: every row by its own position, one launch)
                 FinishRows fp;
                 for (int t = 0; t < T; ++t) fp.pos[t] = (int) wp.rpos[t];
@@ -23975,6 +24022,10 @@ struct Model::Impl {
         }
         if (wp.nrow == 0) {
             if (!attn_core(l, mi, d, p0, T, 0, wp, attn_bound(l), err)) return false;
+            if (d.qs_wait) {   // (DS4_ATTN_QS: never past the layer without q's stream)
+                CK(cudaStreamWaitEvent(s, d.qs_done, 0));
+                d.qs_wait = false;
+            }
         } else if (ma) {   // (DS4_MULTI_ATTN: the rows' attention in one launch a step)
             if (!attn_multi(L0, mi, d.mplan, wp, err)) return false;
             if (!multi_put(l, mi, d, wp, err)) return false;
