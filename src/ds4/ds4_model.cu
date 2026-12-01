@@ -616,6 +616,9 @@ struct Dev {
     cudaStream_t st2 = nullptr;
     cudaEvent_t hc_go = nullptr, hc_done = nullptr;
     unsigned* hc_cnt = nullptr;   // (DS4_HC_MIX_SPLIT) hc_mix_split's counters: kWin for st, then kWin for st2
+    // (DS4_HC_TAIL=2) tail_defer: run_dev's leave for this layer to hand its FFN's hc_post to the next layer;
+    // tail_pend: it did - moe_out / f_post / f_comb wait there for the next layer's hc_tail (d.h not yet updated)
+    bool tail_defer = false, tail_pend = false;
     size_t free0 = 0, total = 0, weights = 0, experts = 0, caches = 0, scratch = 0;
     // (#1026) the VRAM this PC's start and requests allocate after the experts' plan (measured, kept in
     // <pack>/vram-late.txt): kept free beside the reserve, so the reserve is what stays free; late_kept: the file's
@@ -1459,8 +1462,11 @@ struct Model::Impl {
     // expert's w1 / w3 - checked at load on 1 and kWin rows (hc_fuse_check's T, ffn_q8)
     bool hc_fuse_win = false;
     // DS4_HC_TAIL=1 (with DS4_HC_FUSE=2): a decode window's attention tail - hc_post, the FFN's hc_mix and its
-    // hc_split_pre_norm - in one launch (hc_tail), the same bits (hc_tail_check compares it with the three at load)
+    // hc_split_pre_norm - in one launch (hc_tail), the same bits (hc_tail_check compares it with the three at load);
+    // =2 the FFN's tail too: its hc_post goes to the next layer, whose attention hc_mix and split / norm take it in one
+    // hc_tail launch (where nothing between the two layers reads h: run_dev's tail_defer)
     bool hc_tail_on = false;
+    int hc_tail_mode = 0;
     // (DS4_HC_FUSE) whether the fused split rounds x to int8 for the GEMVs after it: a GGUF's, whose q8 GEMVs take the
     // rows (PreQ8).  An EXL3 pack's GEMVs take x as F32, so there the fused launch writes x alone: the split, the norm
     // and the pre copy in one launch instead of three, the same bits (hc_fuse_check compares them, without the GEMVs)
@@ -3858,11 +3864,12 @@ struct Model::Impl {
                                           : "; a decode window's rows too (DS4_HC_FUSE=2)");
         }
         if (const char* v = ds4_env("DS4_HC_TAIL")) {   // (MAYA_DS4_HC_TAIL)
-            if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
-                err = std::string("DS4_HC_TAIL=") + v + ": 1 or 0";
+            if (std::strcmp(v, "2") != 0 && std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
+                err = std::string("DS4_HC_TAIL=") + v + ": 2, 1 or 0";
                 return false;
             }
-            hc_tail_on = std::strcmp(v, "1") == 0;
+            hc_tail_mode = std::atoi(v);
+            hc_tail_on = hc_tail_mode != 0;
             if (hc_tail_on && !hc_fuse_win) {   // (its split and norm are DS4_HC_FUSE=2's, on a window's rows)
                 err = "DS4_HC_TAIL=1 needs DS4_HC_FUSE=2";
                 return false;
@@ -3873,7 +3880,9 @@ struct Model::Impl {
             }
             if (hc_tail_on)
                 std::fprintf(stderr, "ds4: a decode window's attention tail - hc_post, the FFN's hc_mix, its split and "
-                                     "norm - in one launch (DS4_HC_TAIL)\n");
+                                     "norm - in one launch%s (DS4_HC_TAIL=%d)\n",
+                             hc_tail_mode == 2 ? "; the FFN's tail too, with the next layer's attention mix, split and "
+                                                 "norm" : "", hc_tail_mode);
         }
         if (const char* v = ds4_env("DS4_HC_MIX_SPLIT")) {   // (MAYA_DS4_HC_MIX_SPLIT)
             if (std::strcmp(v, "1") != 0 && std::strcmp(v, "2") != 0 && std::strcmp(v, "0") != 0) {
@@ -14448,19 +14457,21 @@ struct Model::Impl {
             std::string bad;
             int runs = 0;
             for (const Layer* lp : {first, last})
-                for (int kind = 0; kind < 3 && bad.empty(); ++kind) {
+                for (int kind = 0; kind < 6 && bad.empty(); ++kind) {
                     const Layer& l = *lp;
+                    const bool ffn = kind < 3;   // (the FFN's tail - =1's - then the attention's - =2's, no pre copy)
+                    const int kd = kind % 3;
                     for (size_t i = 0; i < i_res; ++i) {   // y: random; kind 1 edges by 32-blocks; kind 2 large
                         const int blk = (int) (i % D) / 32;
                         float v = rnd();
-                        if (kind == 1) switch (blk % 6) {
+                        if (kd == 1) switch (blk % 6) {
                                 case 0: v = 0.0f; break;
                                 case 1: v = -0.0f; break;
                                 case 2: v = rnd() * 1e-20f; break;
                                 case 3: v = rnd() * 1e15f; break;
                                 default: break;
                             }
-                        if (kind == 2) v = rnd() * 64.0f;
+                        if (kd == 2) v = rnd() * 64.0f;
                         hin[i] = v;
                     }
                     for (size_t i = i_res; i < i_post; ++i) hin[i] = rnd() * (float) (1 + (i / D) % H);
@@ -14475,16 +14486,16 @@ struct Model::Impl {
                     float* f1 = (float*) (out + set_bytes);
                     const bool q8 = hc_q8;
                     auto args = [&](float* f) {
-                        return hc_args(l, true, f + o_mix, f, in + i_lag, f + o_x,
+                        return hc_args(l, ffn, f + o_mix, f, in + i_lag, f + o_x,
                                        q8 ? (int8_t*) (f + n_f) : nullptr, q8 ? f + o_qd : nullptr, f + o_pre, f + o_post,
-                                       f + o_comb, f + o_copy);
+                                       f + o_comb, ffn ? f + o_copy : nullptr);
                     };
                     bool ok = cudaMemcpyAsync(in, hin.data(), n_in * 4, cudaMemcpyHostToDevice, s) == cudaSuccess &&
                               cudaMemsetAsync(out, 0xA5, 2 * set_bytes, s) == cudaSuccess &&
                               cudaMemsetAsync(cnt, 0, (size_t) T * 4, s) == cudaSuccess;
                     if (ok) {   // the three launches
                         hc_post(in, in + i_res, in + i_post, in + i_comb, D, H, T, f0, s);
-                        hc_mix(f0, l.hcf_fn, H * D, NM, T, g.eps, f0 + o_mix, s);
+                        hc_mix(f0, ffn ? l.hcf_fn : l.hca_fn, H * D, NM, T, g.eps, f0 + o_mix, s);
                         hc_split_pre_norm(args(f0), s, T);
                         HcTail ta;   // the one
                         ta.y = in;
@@ -14492,7 +14503,7 @@ struct Model::Impl {
                         ta.post = in + i_post;
                         ta.comb = in + i_comb;
                         ta.out = f1;
-                        ta.fn = l.hcf_fn;
+                        ta.fn = ffn ? l.hcf_fn : l.hca_fn;
                         ta.n_mix = NM;
                         ta.mix_eps = g.eps;
                         ta.cnt = cnt;
@@ -14520,8 +14531,9 @@ struct Model::Impl {
                                            : at < o_qd * 4   ? "x"
                                            : at < n_f * 4    ? "qd"
                                                              : "q";
-                        bad = std::string(what) + " differs (layer " + std::to_string(l.il) + ", inputs " +
-                              (kind == 0 ? "random" : kind == 1 ? "edges" : "large") + ", byte " + std::to_string(at) + ")";
+                        bad = std::string(what) + " differs (layer " + std::to_string(l.il) + (ffn ? " FFN" : " attention") +
+                              ", inputs " + (kd == 0 ? "random" : kd == 1 ? "edges" : "large") + ", byte " +
+                              std::to_string(at) + ")";
                     }
                 }
             cudaFree(in);
@@ -14529,8 +14541,9 @@ struct Model::Impl {
             cudaFree(cnt);
             cudaFreeHost(back);
             if (!bad.empty()) return fail_at(bad);
-            std::fprintf(stderr, "ds4: CUDA%d HC tail check%s: %d runs (layers %d %d; random / edges / large): h, the "
-                                 "mixes, pre, post, comb, the pre copy, x%s the three launches' bit for bit (DS4_HC_TAIL)\n",
+            std::fprintf(stderr, "ds4: CUDA%d HC tail check%s: %d runs (layers %d %d; FFN and attention; random / edges / "
+                                 "large): h, the mixes, pre, post, comb, the pre copy, x%s the three launches' bit for bit "
+                                 "(DS4_HC_TAIL)\n",
                          d.id, rows.c_str(), runs, first->il, last->il, hc_q8 ? ", q, qd" : "");
         }
         return true;
@@ -23173,6 +23186,7 @@ struct Model::Impl {
         cudaStream_t s = d.st;
         const int D = g.dim, H = g.hc;
         bool started = false;
+        d.tail_pend = d.tail_defer = false;   // (DS4_HC_TAIL=2: nothing carried over from a window before)
         std::vector<char> got(srcs.size(), 0);
         for (int il = 0; il < g.nl; ++il) {
             if (away(il)) continue;   // (the pool: another PC's layer)
@@ -23229,7 +23243,21 @@ struct Model::Impl {
                 if (x.n > 0) xfer_get(x, sr.x_flag, wp.win, s);
             }
             if (mi == 0 && !tap(d, il, T, err)) return false;
+            // (DS4_HC_TAIL=2: this layer's FFN hc_post may go to the next one where nothing between reads h - the
+            //  same group and member on this device, no hand-off back into it, no Engram, no drafter tap, no dump)
+            d.tail_defer = false;
+            if (hc_tail_mode == 2 && dump_l == nullptr && il + 1 < g.nl && !away(il + 1)) {
+                const Layer& N0 = L[(size_t) il + 1];
+                const bool tapped = g.n_mtp > 0 && std::find(g.d_targets.begin(), g.d_targets.end(), il + 1) !=
+                                                       g.d_targets.end();
+                d.tail_defer = N0.grp == L0.grp && !N0.back && N0.nm == L0.nm && !N0.mtp && !tapped &&
+                               mi < N0.nm && member(N0, mi).dev == di && member(N0, mi).eg < 0;
+            }
             if (!layer(L0, mi, p0, T, wp, err)) return false;
+            if (d.tail_pend && !d.tail_defer) {   // (never: layer() defers only on tail_defer)
+                err = "DS4_HC_TAIL=2: a deferred hc_post without leave";
+                return false;
+            }
             if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, il, p0, T);
             const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
             if (last && mi == 0 && il + 1 < g.nl) xfer_put(hand_xfer(d.hand, d, T, true), d.hand_flag, wp.win, d.xcnt, s);
@@ -23237,6 +23265,12 @@ struct Model::Impl {
                 CK(cudaEventRecord(idle_ev[(size_t) di], s));
                 idle_win[(size_t) di].store(wp.win, std::memory_order_release);
             }
+        }
+        d.tail_defer = false;
+        if (d.tail_pend) {   // (never: the last layer has no next one to defer to - the plain hc_post then)
+            d.tail_pend = false;
+            hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
+            std::swap(d.h, d.h2);
         }
         if (d.grp == devs[(size_t) head_dev].grp && !away(g.nl - 1) && !head_rows_dev(di, T, err)) return false;
         if (!idle_ev.empty() && d.grp != back_grp) {   // (its turn over: the expert cache's copies from here, copy_open)
@@ -23776,6 +23810,15 @@ struct Model::Impl {
         const bool ma =
             multi_attn && wp.nrow > 0 && d.mext != nullptr && ma_plan(wp.rseq, wp.rpos, T, g.win, l.mtp, d.mplan);
         prof_mark(d, 0);
+        // (DS4_HC_TAIL=2: the layer before left its FFN's hc_post here - it and this attention's mix, split and norm
+        //  in one launch below; run_dev allowed it only where this layer reads h first - no Engram, no tap, no hand-off)
+        const bool tail_in = d.tail_pend;
+        d.tail_pend = false;
+        const bool tail_here = tail_in && fuse && T <= kWin && l.eg < 0;
+        if (tail_in && !tail_here) {   // (never: run_dev checked - the plain hc_post then)
+            hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
+            std::swap(d.h, d.h2);
+        }
         // Engram
         if (l.eg >= 0) {
             const int cols = (pk.eg_ngram - 1) * pk.eg_heads, ehd = pk.eg_hd;
@@ -23800,15 +23843,31 @@ struct Model::Impl {
             CK(cudaEventRecord(d.hc_go, s));
             CK(cudaStreamWaitEvent(d.st2, d.hc_go, 0));
         }
-        if (ms)
+        if (tail_here) {
+            HcTail ta;
+            ta.y = d.moe_out;
+            ta.res = d.h;
+            ta.post = d.f_post;
+            ta.comb = d.f_comb;
+            ta.out = d.h2;
+            ta.fn = l.hca_fn;
+            ta.n_mix = (2 + H) * H;
+            ta.mix_eps = g.eps;
+            ta.cnt = d.hc_cnt;
+            ta.f = hc_args(l, false, d.mix, d.h2, d.pre, d.x, d.xq8, d.xd8, d.a_pre, d.a_post, d.a_comb, nullptr);
+            hc_tail(ta, s, T);
+            std::swap(d.h, d.h2);
+        } else if (ms)
             hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, hcc, l.hca_scale, l.hca_base, H,
                          g.sinkhorn, g.hc_eps, d.a_pre, d.a_post, d.a_comb, hcs);
         else
             hc_mix(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, hcs);
         gg::PreQ8 xq8;
         if (fuse) {   // (d.xq8 / d.xd8 null without hc_q8: x alone)
-            hc_split_pre_norm(
-                hc_args(l, false, d.mix, d.h, d.pre, d.x, d.xq8, d.xd8, d.a_pre, d.a_post, d.a_comb, nullptr), s, T);
+            if (!tail_here)
+                hc_split_pre_norm(
+                    hc_args(l, false, d.mix, d.h, d.pre, d.x, d.xq8, d.xd8, d.a_pre, d.a_post, d.a_comb, nullptr), s,
+                    T);
             xq8.x = d.x;
             xq8.q = d.xq8;
             xq8.d = d.xd8;
@@ -24147,6 +24206,11 @@ struct Model::Impl {
             }
             if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
             ablate(d, d.moe_out, T, wp, s);
+            if (d.tail_defer && fuse && T <= kWin && acc_dump == nullptr) {   // (DS4_HC_TAIL=2: the next layer's)
+                d.tail_pend = true;
+                prof_mark(d, 5);
+                return true;
+            }
             hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
             std::swap(d.h, d.h2);
             if (acc_dump != nullptr) {
