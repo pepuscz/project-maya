@@ -4166,7 +4166,6 @@ void hc_split_pre_norm(const HcFuse& a, cudaStream_t s, int T) {
 void hc_msn(const HcMsn& a, cudaStream_t s, int T) {
     if (T > 0) pdl_launch(hc_msn_kernel, dim3((a.n_mix + 3) / 4 + 1, T), 1024, 0, s, a);
 }
-}
 void engram_dequant_tok(const uint8_t* src, size_t per, int cols, int T, int hd, float* out, cudaStream_t s, int fmt) {
     if (T > 0) pdl_launch(engram_dequant_tok_kernel, T * cols, kThreads, 0, s, src, per, cols, hd, out, fmt);
 }
