@@ -531,6 +531,18 @@ class EngineFault(EngineDied):
 # again by themselves (the same long request, minutes of decode, for an error the client should see)
 ENGINE_ERROR_STATUS = 422
 
+# the STAT keys a request's row keeps (request_stat): DeepSeek's, the ones a round model needs
+REQUEST_STAT_KEYS = ("tok_s", "ms_tok", "vram_hit", "cpu", "helper", "helper_ms", "disk", "disk_mb", "ram_fetch",
+                     "draft_rounds", "draft_ms", "verify_ms", "drafts", "draft_acc", "draft_off", "engram_ms")
+
+
+def request_stat(stat, started):
+    """The REQUEST_STAT_KEYS of the engine's last STAT line when it came during this request (None: no STAT line since
+    the request started - an engine that prints none, or an answer with no decode)."""
+    if not isinstance(stat, dict) or not isinstance(stat.get("time"), float) or stat["time"] < started:
+        return None
+    return {k: stat[k] for k in REQUEST_STAT_KEYS if k in stat}
+
 # maya-ds4's END line (ahead of the request's DONE) carries the decode's own reason since #827 - the failed call, the
 # position: "END a GPU's state is unknown after this request (<reason>) - the engine ends (exit 3); ..."
 END_REASON = re.compile(r"after this request \((.*)\) - the engine ends")
@@ -5711,7 +5723,11 @@ class Service:
                             ("lookup_accepted", "lookup_kept"), ("lookup_offered", "lookup_offered"),
                             ("lookup_rounds", "lookup_rounds"), ("draft_positions", "draft_positions"))
                             if src in last}),
-                        "loop_guard": guards[0].summary() if guards and guards[0].events else None}
+                        "loop_guard": guards[0].summary() if guards and guards[0].events else None,
+                        # the engine's last STAT line of this request (DeepSeek prints one at the end of each answer,
+                        # over its decode): picks a token on the helper, the CPU lane and the disk, the VRAM hit, the
+                        # drafter's and the verify's host time, the drafts - the passive real-use counters (#128)
+                        "stat": request_stat(getattr(self.engine, "stat", None), started)}
                     self.history.append(row)
                     t = self.totals
                     self._note_peak(row["decode_tok_s"], n, started)
