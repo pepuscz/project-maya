@@ -110,12 +110,11 @@ struct HcFuse {
 /// T rows (DS4_HC_FUSE=2: a decode window's): row t's at hc_split's / hc_pre_norm's / q8's strides - mixes + 32 t,
 /// pre / post / pre_copy + 8 t, comb + 64 t, h + hc dim t, mix + 8 t, x / q + dim t, qd + dim / 32 t
 void hc_split_pre_norm(const HcFuse& a, cudaStream_t s, int T = 1);
-/// (DS4_HC_MSN) hc_mix on h (hc_post's output, in memory) and hc_split_pre_norm (f) in one launch: grid (n_mix + 1,
-/// T) of 256 threads.  Block m < n_mix is hc_mix_kernel's block m, the same code; the row's block that ends its mixes
-/// last (a count a row in cnt, set back to 0 by it) runs hc_split_pre_norm's split warp on them.  Block n_mix is
-/// hc_split_pre_norm's norm block: its 1024 threads' work done by 256, each thread four of them (the 1024-thread
-/// block's warp w by warp w % 8), so every sum adds in the same order - the same bits.  f.mixes the mixes' rows (32
-/// apart), f.h = h; hc 4, n_mix <= 32, dim <= 8192 (as DS4_HC_FUSE).
+/// (DS4_HC_MSN) hc_mix on h (hc_post's output, in memory) and hc_split_pre_norm (f) in one launch: grid (nmb + 1, T)
+/// of 1024 threads, nmb = ceil(n_mix / 4).  Block b < nmb holds four of hc_mix_kernel's blocks (m = 4 b + its 256-thread
+/// group), each its code and block_sum's order on its own 8 warps; the row's group that ends its mixes last (a count a
+/// row in cnt, set back to 0 by it) runs hc_split_pre_norm's split warp on them.  Block nmb is hc_split_pre_norm's norm
+/// block as it is - the same bits.  f.mixes the mixes' rows (32 apart), f.h = h; hc 4, n_mix <= 32, dim <= 8192.
 struct HcMsn {
     const float* fn = nullptr;
     int n_mix = 0;
