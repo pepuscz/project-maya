@@ -7174,16 +7174,6 @@ struct Model::Impl {
         }();
         return on;
     }
-    // DS4_EG_LATE=1 (opt-in): a run of one chunk does not wait for all its Engram rows before its first layer - each
-    // Engram layer waits for its own table's rows (the reader puts them out table by table, the first layer's first),
-    // so the layers before it run while the rest are read (a small read's start: ~35 rows a token from the SSD)
-    static bool eg_late_on() {
-        static const bool on = [] {
-            const char* v = ds4_env("DS4_EG_LATE");
-            return v != nullptr && std::atoi(v) != 0;
-        }();
-        return on;
-    }
     static int light_cap() {
         static const int n = [] {
             const char* v = ds4_env("DS4_PROMPT_LIGHT_CAP");
