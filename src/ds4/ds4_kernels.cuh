@@ -434,8 +434,10 @@ struct RoutePair {
     int T = 1;   // (=2: a window's rows, 1 .. kWin)
     float rs_w = 0.0f;   // (route_pair sets these from MAYA_DS4_RESIDENT_SKIP_W / _TOPK)
     int rs_k = 0;
+    int x_sent = 0;   // (DS4_X_EARLY: req->x already copied by DMA - the kernel leaves it; route_pair's x_done orders it)
 };
-bool route_pair(const RoutePair& a, cudaStream_t s);
+/// x_done (DS4_X_EARLY, else nullptr): the event of req->x's copy - the publish waits for it, the routing does not
+bool route_pair(const RoutePair& a, cudaStream_t s, cudaEvent_t x_done = nullptr);
 /// Waits (one thread, on the device) until *seq_ptr == seq.
 void wait_seq(const unsigned* seq_ptr, unsigned seq, cudaStream_t s);
 /// (DS4_ATTN_PF) wait_seq with a read ahead beside it: block 0 waits for *seq_ptr == seq as wait_seq_kernel does, then

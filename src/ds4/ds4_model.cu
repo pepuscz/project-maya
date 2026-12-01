@@ -616,6 +616,7 @@ struct Dev {
     // lagged pre): their stream, the stream's go (st -> st2) and its done (st2 -> st)
     cudaStream_t st2 = nullptr;
     cudaEvent_t hc_go = nullptr, hc_done = nullptr;
+    cudaEvent_t xe_go = nullptr, xe_done = nullptr;   // (DS4_X_EARLY: req->x's copy on st2)
     unsigned* hc_cnt = nullptr;   // (DS4_HC_MIX_SPLIT) hc_mix_split's counters: kWin for st, then kWin for st2
     // (DS4_ATTN_PF) wait_seq_pf's stop word and sink (2 words), its launches' count (each launch's token) and its read
     // ahead's blocks
@@ -1473,6 +1474,11 @@ struct Model::Impl {
     // (it only reads).  pf_sets[il][mi]: layer il's member mi's set (the next layer's member mi), empty: none
     int attn_pf = 0;
     std::vector<std::vector<PfSet>> pf_sets;
+    // DS4_X_EARLY=1 (opt-in): a decode window's lead copies its rows' x into the request (host memory, for the CPU lane
+    // and the helper) by DMA on st2 as soon as x is made - beside the router's GEMV and routing - instead of
+    // route_pair_kernel's stores after the routing (333a / 334a: route_pair grows ~3.4 us a row, the x4 link's rate);
+    // the publish waits for the copy.  The same bytes; every row's x, not only the rows with a pick off the card
+    bool x_early = false;
     // (DS4_HC_FUSE) whether the fused split rounds x to int8 for the GEMVs after it: a GGUF's, whose q8 GEMVs take the
     // rows (PreQ8).  An EXL3 pack's GEMVs take x as F32, so there the fused launch writes x alone: the split, the norm
     // and the pre copy in one launch instead of three, the same bits (hc_fuse_check compares them, without the GEMVs)
@@ -3852,6 +3858,8 @@ struct Model::Impl {
             CK(cudaStreamCreateWithPriority(&d.st2, cudaStreamNonBlocking, greatest));
             CK(cudaEventCreateWithFlags(&d.hc_go, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&d.hc_done, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&d.xe_go, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&d.xe_done, cudaEventDisableTiming));
             {   // what other programs hold on it (this process: its context only, so far) - the plan below works around
                 // it, so the experts it would have held go to the CPU lane: said loudly, not only in the placement lines
                 size_t fr = 0, tot = 0;
@@ -3953,6 +3961,15 @@ struct Model::Impl {
                 err = "DS4_ATTN_PF needs DS4_MOE_LATE_PART=1";
                 return false;
             }
+        }
+        if (const char* v = ds4_env("DS4_X_EARLY")) {
+            if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
+                err = std::string("DS4_X_EARLY=") + v + ": 1 or 0";
+                return false;
+            }
+            x_early = v[0] == '1';
+            if (x_early)
+                std::fprintf(stderr, "ds4: a decode window's x into the request by DMA beside the routing (DS4_X_EARLY=1)\n");
         }
         if (const char* v = ds4_env("DS4_HC_MIX_SPLIT")) {   // (MAYA_DS4_HC_MIX_SPLIT)
             if (std::strcmp(v, "1") != 0 && std::strcmp(v, "2") != 0 && std::strcmp(v, "0") != 0) {
@@ -24207,9 +24224,20 @@ struct Model::Impl {
                 rp.T = T;
             }
             if (route_fusable(l, nx1, m1, D)) {   // (a GEMV not gone in reaches no routing; a routing, no publish)
+                // (DS4_X_EARLY: x into the request on st2 now, beside the GEMV and the routing; a window, st2 free)
+                cudaEvent_t xd = nullptr;
+                if (x_early && !rh_lead && !hs && wp.nrow == 0) {
+                    CK(cudaEventRecord(d.xe_go, s));
+                    CK(cudaStreamWaitEvent(d.st2, d.xe_go, 0));
+                    CK(cudaMemcpy2DAsync(preq->x, sizeof(preq->x[0]), d.x, (size_t) D * sizeof(float),
+                                         (size_t) D * sizeof(float), (size_t) T, cudaMemcpyDeviceToHost, d.st2));
+                    CK(cudaEventRecord(d.xe_done, d.st2));
+                    rp.x_sent = 1;
+                    xd = d.xe_done;
+                }
                 if (!gemv_f32_pair(l.gate_w, l.n_exp, d.glog, nx1->gate_w, nx1->n_exp, d.glog_a, d.x, D, s, T,
                                    1024) ||
-                    !route_pair(rp, s)) {
+                    !route_pair(rp, s, xd)) {
                     err = "the fused router stage: a launch did not go in";
                     return false;
                 }
