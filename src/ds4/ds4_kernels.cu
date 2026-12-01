@@ -618,40 +618,39 @@ __global__ void __launch_bounds__(1024) hc_split_pre_norm_kernel(const HcFuse a)
     if (on) comb[lane] = c;
 }
 
-// (DS4_HC_MSN) hc_mix + hc_split_pre_norm in one launch (ds4_kernels.cuh); grid (n_mix + 1, T), kThreads threads;
-// hc_msn_check (ds4_model.cu) compares it with the two launches byte for byte at load
-__global__ void __launch_bounds__(kThreads) hc_msn_kernel(const HcMsn a) {
-    pdl_wait();
-    pdl_trigger();
-    const size_t t = blockIdx.y;
-    const HcFuse& f = a.f;
-    const int dim = f.dim, hc = f.hc;
-    const int lane = threadIdx.x & 31, rw = threadIdx.x >> 5;   // (kThreads = 8 warps)
-    if ((int) blockIdx.x == a.n_mix) {
-        // hc_split_pre_norm's norm block: virtual thread x = (rw + 8 j) * 32 + lane of its 1024, j < 4
+// (DS4_HC_MSN) hc_split_pre_norm's norm block, its 1024 threads' work done by 256: virtual thread x = (rw + 8 j) * 32 +
+// lane, j < 4, so each warp's butterfly and the 32 warps' sums add as block_sum adds them.  NPER = elements a virtual
+// thread (dim / 1024 rounded up, at most 8): a compile-time count, so r and w stay in registers
+template <int NPER>
+__device__ __forceinline__ void hc_msn_norm(const HcFuse& f, size_t t, int lane, int rw) {
         __shared__ float red[32];
         __shared__ float total;
+    const int dim = f.dim, hc = f.hc;
         const float* mix = f.mix + 8 * t;
         const float* h = f.h + t * (size_t) hc * dim;
         float* x = f.x + t * (size_t) dim;
         int8_t* q = f.q != nullptr ? f.q + t * (size_t) dim : nullptr;
         float* qd = f.qd != nullptr ? f.qd + t * (size_t) (dim / 32) : nullptr;
-        float r[4][8];
-        float ss[4];
+    float r[4][NPER], wv[4][NPER], ss[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int vx = (rw + 8 * j) * 32 + lane;
             ss[j] = 0.0f;
-            int n = 0;
-            for (int e = vx; e < dim; e += 1024, ++n) {
+#pragma unroll
+        for (int n = 0; n < NPER; ++n) {
+            const int e = vx + 1024 * n;
+            r[j][n] = 0.0f;
+            wv[j][n] = 0.0f;
+            if (e >= dim) continue;
                 float v = 0.0f;
                 for (int s = 0; s < hc; ++s) v += mix[s] * h[(size_t) s * dim + e];
                 r[j][n] = v;
                 ss[j] += v * v;
+            if (f.w != nullptr) wv[j][n] = f.w[e];   // (loaded here: no load waits behind the stores below)
             }
         }
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {   // (block_sum: each warp's butterfly, then the 32 warps' sums in warp 0)
+    for (int j = 0; j < 4; ++j) {
             const float w = warp_sum(ss[j]);
             if (lane == 0) red[rw + 8 * j] = w;
         }
@@ -665,9 +664,11 @@ __global__ void __launch_bounds__(kThreads) hc_msn_kernel(const HcMsn a) {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int vx = (rw + 8 * j) * 32 + lane;
-            int n = 0;
-            for (int e = vx; e < dim; e += 1024, ++n) {
-                const float v = f.w != nullptr ? r[j][n] * inv * f.w[e] : r[j][n];
+#pragma unroll
+        for (int n = 0; n < NPER; ++n) {
+            const int e = vx + 1024 * n;
+            if (e >= dim) continue;   // (dim % 32 == 0: a warp's lanes all in or all out)
+            const float v = f.w != nullptr ? r[j][n] * inv * wv[j][n] : r[j][n];
                 x[e] = v;
                 if (q == nullptr) continue;
                 float am = fabsf(v);
@@ -678,6 +679,19 @@ __global__ void __launch_bounds__(kThreads) hc_msn_kernel(const HcMsn a) {
                 if (lane == 0) qd[e / 32] = sc;
             }
         }
+}
+// (DS4_HC_MSN) hc_mix + hc_split_pre_norm in one launch (ds4_kernels.cuh); grid (n_mix + 1, T), kThreads threads;
+// hc_msn_check (ds4_model.cu) compares it with the two launches byte for byte at load
+template <int NPER>
+__global__ void __launch_bounds__(kThreads) hc_msn_kernel(const HcMsn a) {
+    pdl_wait();
+    pdl_trigger();
+    const size_t t = blockIdx.y;
+    const HcFuse& f = a.f;
+    const int dim = f.dim, hc = f.hc;
+    const int lane = threadIdx.x & 31, rw = threadIdx.x >> 5;   // (kThreads = 8 warps)
+    if ((int) blockIdx.x == a.n_mix) {
+        hc_msn_norm<NPER>(f, t, lane, rw);
         return;
     }
     // hc_mix_kernel's block m, then (the row's last) the split warp
@@ -4153,7 +4167,18 @@ void hc_split_pre_norm(const HcFuse& a, cudaStream_t s, int T) {
     hc_split_pre_norm_kernel<<<dim3(2, (unsigned) std::max(1, T)), 1024, 0, s>>>(a);
 }
 void hc_msn(const HcMsn& a, cudaStream_t s, int T) {
-    if (T > 0) pdl_launch(hc_msn_kernel, dim3(a.n_mix + 1, T), kThreads, 0, s, a);
+    if (T <= 0) return;
+    const dim3 grid(a.n_mix + 1, T);
+    switch ((a.f.dim + 1023) / 1024) {   // (dim <= 8192: DS4_HC_FUSE's limit)
+        case 1: pdl_launch(hc_msn_kernel<1>, grid, kThreads, 0, s, a); break;
+        case 2: pdl_launch(hc_msn_kernel<2>, grid, kThreads, 0, s, a); break;
+        case 3: pdl_launch(hc_msn_kernel<3>, grid, kThreads, 0, s, a); break;
+        case 4: pdl_launch(hc_msn_kernel<4>, grid, kThreads, 0, s, a); break;
+        case 5: pdl_launch(hc_msn_kernel<5>, grid, kThreads, 0, s, a); break;
+        case 6: pdl_launch(hc_msn_kernel<6>, grid, kThreads, 0, s, a); break;
+        case 7: pdl_launch(hc_msn_kernel<7>, grid, kThreads, 0, s, a); break;
+        default: pdl_launch(hc_msn_kernel<8>, grid, kThreads, 0, s, a); break;
+    }
 }
 void engram_dequant_tok(const uint8_t* src, size_t per, int cols, int T, int hd, float* out, cudaStream_t s, int fmt) {
     if (T > 0) pdl_launch(engram_dequant_tok_kernel, T * cols, kThreads, 0, s, src, per, cols, hd, out, fmt);
