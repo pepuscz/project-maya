@@ -332,9 +332,9 @@ LINE_PATCH = {
         #  name as it always did)
         (108, "Glmf_Hook_Install() { glmf_install_launch_hook(&glmf_hook); }", "Glmf_Hook_Install() { (void) &glmf_hook; }"),
         # (the WMMA attention's launch through a lambda's kernel argument: no matrix cores on Intel - never reached)
-        (5933, "pdl_launch(kern, dim3(heads / (16 * g), T), kThreads * g, 0, s, q, win, (const uint8_t*) ckv, sel, sel_stride, a,",
+        (5983, "pdl_launch(kern, dim3(heads / (16 * g), T), kThreads * g, 0, s, q, win, (const uint8_t*) ckv, sel, sel_stride, a,",
          "                (void) kern, (void) g;", True),
-        (5934, "sink, heads, scale, out, q16, o16, fin_rd, fin_pos, fin_freqs, fin_og);", "", True),
+        (5984, "sink, heads, scale, out, q16, o16, fin_rd, fin_pos, fin_freqs, fin_og);", "", True),
     ),
     "src/ds4/ds4_model.cu": (
         # (a discrete Arc card only: a processor's integrated GPU refused in words - maya_ds4_sycl.h, discrete_ok)
@@ -342,7 +342,7 @@ LINE_PATCH = {
          "if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0 || !::maya::sycl_compat::ds4::discrete_ok(err)) {"),
         (4560, 'err = "no CUDA device";', 'if (err.empty()) err = "no Intel GPU found (Level Zero)";'),
         # (the PCIe lane: its fetch kernel polls the host's ready flags while it runs - no Intel form; off there)
-        (20302, "return v != nullptr && std::atoi(v) == 0;", "(void) v; return true;"),
+        (20313, "return v != nullptr && std::atoi(v) == 0;", "(void) v; return true;"),
     ),
     "tests/ds4_gguf_test.cu": (   # (the PCIe lane's test: its fetch kernel polls host flags while it runs - the lane is
                                   #  off on Intel, and a running kernel there does not see the host's writes)
@@ -475,17 +475,17 @@ LINE_PATCH = {
 # maya-ds4's AMD-only conditions: AMD's device names (gcnArchName), its symbol copies, its RDNA kernels and its prompt
 # experts' MMQ path (ds4_iq.cu's !MAYA_DS4_IQ_ONLY blocks); and every "AMD or the CUDA peer all-reduce" condition - the
 # Intel build has no peer all-reduce (one GPU; CMakeLists.txt takes DS4_CUDA_PEER_AR away), so Intel reads them false
-_DS4_PEER = {"src/ds4/ds4_kernels.cu": (4261, 6237),
-             "src/ds4/ds4_model.cu": (1249, 1317, 2584, 6490, 21683, 22373, 22710, 23137, 23147, 23169, 26058, 26410,
-                                      26755, 29552, 29832)}
-_DS4_AMD = {"src/ds4/ds4_kernels.cu": (1683, 5138, 5401, 5822, 5846, 5994),
+_DS4_PEER = {"src/ds4/ds4_kernels.cu": (4261, 6287),
+             "src/ds4/ds4_model.cu": (1249, 1317, 2584, 6490, 21694, 22384, 22721, 23148, 23158, 23180, 26069, 26421,
+                                      26766, 29563, 29843)}
+_DS4_AMD = {"src/ds4/ds4_kernels.cu": (1683, 5188, 5451, 5872, 5896, 6044),
             # (the EXL3 kernels maya-ds4 runs: AMD's byte-sum / permute / funnel-shift builtins, its packed 16-bit
             #  multiplies, its address-space cast, its gfx11 prompt kernels - Intel takes CUDA's plain forms there and
             #  AMD's portable kernels everywhere else, its per-arch choices answered "not that arch": maya_ds4_sycl.h)
             "src/kernels/cuda/exl3.cu": (94, 105, 131, 167, 186, 385, 3097, 4344, 4372),
             "src/ds4/ds4_gguf.cu": (1367, 1507),
             "src/ds4/ds4_model.cu": (1960, 2683, 4605, 4735, 4768, 4782, 4863, 6636, 6747, 7094, 7134, 7167, 7201,
-                                     8834, 11000, 13818, 19773, 23449, 23496, 23558, 23608, 26451)}
+                                     8845, 11011, 13829, 19784, 23460, 23507, 23569, 23619, 26462)}
 KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (1292, 2544, 3558, 4152, 4728),
                  "src/hy4/hy4_kernels.cuh": (363,),
                  "src/hy4/hy4_model.cu": (639, 2054, 3589, 3706, 8287),
