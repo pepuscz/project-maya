@@ -342,7 +342,7 @@ LINE_PATCH = {
          "if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0 || !::maya::sycl_compat::ds4::discrete_ok(err)) {"),
         (4560, 'err = "no CUDA device";', 'if (err.empty()) err = "no Intel GPU found (Level Zero)";'),
         # (the PCIe lane: its fetch kernel polls the host's ready flags while it runs - no Intel form; off there)
-        (20288, "return v != nullptr && std::atoi(v) == 0;", "(void) v; return true;"),
+        (20302, "return v != nullptr && std::atoi(v) == 0;", "(void) v; return true;"),
     ),
     "tests/ds4_gguf_test.cu": (   # (the PCIe lane's test: its fetch kernel polls host flags while it runs - the lane is
                                   #  off on Intel, and a running kernel there does not see the host's writes)
@@ -476,8 +476,8 @@ LINE_PATCH = {
 # experts' MMQ path (ds4_iq.cu's !MAYA_DS4_IQ_ONLY blocks); and every "AMD or the CUDA peer all-reduce" condition - the
 # Intel build has no peer all-reduce (one GPU; CMakeLists.txt takes DS4_CUDA_PEER_AR away), so Intel reads them false
 _DS4_PEER = {"src/ds4/ds4_kernels.cu": (4261, 6237),
-             "src/ds4/ds4_model.cu": (1249, 1317, 2584, 6490, 21669, 22359, 22696, 23123, 23133, 23155, 26044, 26396,
-                                      26741, 29538, 29818)}
+             "src/ds4/ds4_model.cu": (1249, 1317, 2584, 6490, 21683, 22373, 22710, 23137, 23147, 23169, 26058, 26410,
+                                      26755, 29552, 29832)}
 _DS4_AMD = {"src/ds4/ds4_kernels.cu": (1683, 5138, 5401, 5822, 5846, 5994),
             # (the EXL3 kernels maya-ds4 runs: AMD's byte-sum / permute / funnel-shift builtins, its packed 16-bit
             #  multiplies, its address-space cast, its gfx11 prompt kernels - Intel takes CUDA's plain forms there and
@@ -485,7 +485,7 @@ _DS4_AMD = {"src/ds4/ds4_kernels.cu": (1683, 5138, 5401, 5822, 5846, 5994),
             "src/kernels/cuda/exl3.cu": (94, 105, 131, 167, 186, 385, 3093, 4294, 4322),
             "src/ds4/ds4_gguf.cu": (1367, 1507),
             "src/ds4/ds4_model.cu": (1960, 2683, 4605, 4735, 4768, 4782, 4863, 6636, 6747, 7094, 7134, 7167, 7201,
-                                     8820, 10986, 13804, 19759, 23435, 23482, 23544, 23594, 26437)}
+                                     8834, 11000, 13818, 19773, 23449, 23496, 23558, 23608, 26451)}
 KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (1292, 2544, 3558, 4152, 4728),
                  "src/hy4/hy4_kernels.cuh": (363,),
                  "src/hy4/hy4_model.cu": (639, 2054, 3589, 3706, 8287),
