@@ -20384,11 +20384,46 @@ class cuda_backend final : public backend {
             }
         }
 
+        // A pageable host-to-device copy is pinned in place by the HIP runtime, and on a file mapping those pins stay:
+        // page cache nothing can reclaim, read back by the driver whenever the mapping is released (Radeon 8060S
+        // helper: the cache of every layer already placed came back after each release, 3 GiB more a layer). The
+        // uploads that read a mapping go through one pinned buffer of the engine's instead.
+        uint8_t * load_stage_h = nullptr;
+        bool      load_stage_tried = false;
+        auto load_h2d = [&](void * dst, const uint8_t * src, size_t n) {
+#if defined(MAYA_USE_HIP) && defined(__linux__)
+            constexpr size_t kStage = 64ull << 20;
+            if (!load_stage_tried) {
+                load_stage_tried = true;
+                if (env_flag("MAYA_NC_LOAD_STAGE") != 0 &&
+                    cudaMallocHost(reinterpret_cast<void **>(&load_stage_h), kStage) == cudaSuccess) {
+                    host_pinned_allocs_.push_back(load_stage_h);
+                } else {
+                    (void) cudaGetLastError();
+                    load_stage_h = nullptr;
+                }
+            }
+            if (load_stage_h) {
+                const uintptr_t pg = (uintptr_t) sysconf(_SC_PAGESIZE);
+                for (size_t o = 0; o < n; o += kStage) {
+                    const size_t c = std::min(kStage, n - o);
+                    // (read ahead of the copy: this chunk and the next)
+                    const uintptr_t a0 = ((uintptr_t) (src + o)) & ~(pg - 1);
+                    const uintptr_t a1 = (uintptr_t) (src + std::min(n, o + 2 * kStage));
+                    (void) madvise((void *) a0, (size_t) (a1 - a0), MADV_WILLNEED);
+                    std::memcpy(load_stage_h, src + o, c);
+                    NCCK(cudaMemcpy(static_cast<uint8_t *>(dst) + o, load_stage_h, c, cudaMemcpyHostToDevice));
+                }
+                return;
+            }
+#endif
+            NCCK(cudaMemcpy(dst, src, n, cudaMemcpyHostToDevice));
+        };
         auto upload_raw_dev = [&](const gguf_tensor & t, int di, uint64_t & up) -> uint8_t * {
             cudaSetDevice(devs_[(size_t) di].runtime);
             uint8_t * p = nullptr;
             NCCK(cudaMalloc(&p, t.nbytes ? t.nbytes : 1));
-            if (t.nbytes) { NCCK(cudaMemcpy(p, t.data, t.nbytes, cudaMemcpyHostToDevice)); }
+            if (t.nbytes) { load_h2d(p, t.data, t.nbytes); }
             allocs_.emplace_back(di, p);
             up += t.nbytes;
             return p;
@@ -20492,7 +20527,7 @@ class cuda_backend final : public backend {
             cudaSetDevice(devs_[(size_t) di].runtime);
             uint8_t * p = nullptr;
             NCCK(cudaMalloc(&p, nb ? nb : 1));
-            if (nb) { NCCK(cudaMemcpy(p, tp->data + (size_t) row0 * rb, nb, cudaMemcpyHostToDevice)); }
+            if (nb) { load_h2d(p, tp->data + (size_t) row0 * rb, nb); }
             allocs_.emplace_back(di, p);
             up += nb;
             dm.d = p;
@@ -20784,17 +20819,15 @@ class cuda_backend final : public backend {
                             NCCK(cudaMalloc(&up_vram_d, ub));
                             NCCK(cudaMalloc(&dn_vram_d, db));
                             if (is_identity) {
-                                NCCK(cudaMemcpy(up_vram_d, l.h_up_src, ub, cudaMemcpyHostToDevice));
-                                NCCK(cudaMemcpy(dn_vram_d, l.h_dn_src, db, cudaMemcpyHostToDevice));
+                                load_h2d(up_vram_d, l.h_up_src, ub);
+                                load_h2d(dn_vram_d, l.h_dn_src, db);
                             } else {
                                 for (uint32_t j = 0; j < n_vram; ++j) {
                                     const uint32_t e = order[j];
-                                    NCCK(cudaMemcpy(up_vram_d + (size_t) j * l.up_stride,
-                                                    l.h_up_src + (size_t) e * l.up_stride, l.up_stride,
-                                                    cudaMemcpyHostToDevice));
-                                    NCCK(cudaMemcpy(dn_vram_d + (size_t) j * l.dn_stride,
-                                                    l.h_dn_src + (size_t) e * l.dn_stride, l.dn_stride,
-                                                    cudaMemcpyHostToDevice));
+                                    load_h2d(up_vram_d + (size_t) j * l.up_stride,
+                                                    l.h_up_src + (size_t) e * l.up_stride, l.up_stride);
+                                    load_h2d(dn_vram_d + (size_t) j * l.dn_stride,
+                                                    l.h_dn_src + (size_t) e * l.dn_stride, l.dn_stride);
                                 }
                             }
                             allocs_.emplace_back(di, up_vram_d);
@@ -20838,19 +20871,15 @@ class cuda_backend final : public backend {
                                 NCCK(cudaMalloc(&h_up_d, ub));
                                 NCCK(cudaMalloc(&h_dn_d, db));
                                 if (is_identity) {
-                                    NCCK(cudaMemcpy(h_up_d, l.h_up_src + (size_t) n_vram * l.up_stride, ub,
-                                                    cudaMemcpyHostToDevice));
-                                    NCCK(cudaMemcpy(h_dn_d, l.h_dn_src + (size_t) n_vram * l.dn_stride, db,
-                                                    cudaMemcpyHostToDevice));
+                                    load_h2d(h_up_d, l.h_up_src + (size_t) n_vram * l.up_stride, ub);
+                                    load_h2d(h_dn_d, l.h_dn_src + (size_t) n_vram * l.dn_stride, db);
                                 } else {
                                     for (uint32_t j = 0; j < n_helper; ++j) {
                                         const uint32_t e = order[n_vram + j];
-                                        NCCK(cudaMemcpy(h_up_d + (size_t) j * l.up_stride,
-                                                        l.h_up_src + (size_t) e * l.up_stride, l.up_stride,
-                                                        cudaMemcpyHostToDevice));
-                                        NCCK(cudaMemcpy(h_dn_d + (size_t) j * l.dn_stride,
-                                                        l.h_dn_src + (size_t) e * l.dn_stride, l.dn_stride,
-                                                        cudaMemcpyHostToDevice));
+                                        load_h2d(h_up_d + (size_t) j * l.up_stride,
+                                                        l.h_up_src + (size_t) e * l.up_stride, l.up_stride);
+                                        load_h2d(h_dn_d + (size_t) j * l.dn_stride,
+                                                        l.h_dn_src + (size_t) e * l.dn_stride, l.dn_stride);
                                     }
                                 }
                                 allocs_.emplace_back(helper_di_, h_up_d);
@@ -21009,17 +21038,15 @@ class cuda_backend final : public backend {
                                 NCCK(cudaMalloc(&l.up_vram_d, ub));
                                 NCCK(cudaMalloc(&l.dn_vram_d, db));
                                 if (!has_hot) {
-                                    NCCK(cudaMemcpy(l.up_vram_d, l.h_up_src, ub, cudaMemcpyHostToDevice));
-                                    NCCK(cudaMemcpy(l.dn_vram_d, l.h_dn_src, db, cudaMemcpyHostToDevice));
+                                    load_h2d(l.up_vram_d, l.h_up_src, ub);
+                                    load_h2d(l.dn_vram_d, l.h_dn_src, db);
                                 } else {
                                     for (uint32_t j = 0; j < n_vram; ++j) {
                                         const uint32_t e = ord[j];
-                                        NCCK(cudaMemcpy(l.up_vram_d + (size_t) j * l.up_stride,
-                                                        l.h_up_src + (size_t) e * l.up_stride, l.up_stride,
-                                                        cudaMemcpyHostToDevice));
-                                        NCCK(cudaMemcpy(l.dn_vram_d + (size_t) j * l.dn_stride,
-                                                        l.h_dn_src + (size_t) e * l.dn_stride, l.dn_stride,
-                                                        cudaMemcpyHostToDevice));
+                                        load_h2d(l.up_vram_d + (size_t) j * l.up_stride,
+                                                        l.h_up_src + (size_t) e * l.up_stride, l.up_stride);
+                                        load_h2d(l.dn_vram_d + (size_t) j * l.dn_stride,
+                                                        l.h_dn_src + (size_t) e * l.dn_stride, l.dn_stride);
                                     }
                                 }
                                 allocs_.emplace_back(di, l.up_vram_d);
