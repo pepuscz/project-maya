@@ -19965,6 +19965,9 @@ class cuda_backend final : public backend {
             }
             mopt.explicit_layer_split = !opt.layer_counts.empty();
             mopt.lead_exp_pct         = env_pct("MAYA_NC_HELPER_EXPERTS_LEAD");
+            // MAYA_NC_MTP_EXPERTS_LEAD=pct: the share of the MTP block's experts on lead 0 (the cap above holds every
+            // block of every lead card to one share; this one leaves the trunk blocks uncapped)
+            mopt.mtp_lead_exp_pct     = env_pct("MAYA_NC_MTP_EXPERTS_LEAD");
             mopt.expert_cache_mib     = opt.expert_cache_mib;
 
             // Pre-reserve dynamic batch_max_ workspace headroom for HIP mixed-GPU prefill (up to 512)
