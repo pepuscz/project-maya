@@ -15,6 +15,10 @@ if(TARGET nc_test_uma_plan)
   add_test(NAME nc_test_uma_plan COMMAND $<TARGET_FILE:nc_test_uma_plan>)
 endif()
 
+if(TARGET nc_test_split_bf16)
+  add_test(NAME nc_test_split_bf16 COMMAND $<TARGET_FILE:nc_test_split_bf16>)
+endif()
+
 if(TARGET nc_test_p2p_probe)
   add_test(NAME nc_test_p2p_probe COMMAND $<TARGET_FILE:nc_test_p2p_probe>)
 endif()
