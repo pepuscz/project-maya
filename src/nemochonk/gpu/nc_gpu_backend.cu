@@ -20484,6 +20484,10 @@ class cuda_backend final : public backend {
             // (MAYA_NC_HELPER_DRAFT=1: none of the drafter's experts on the cards - the helper's pool takes them first,
             //  plan_tp_mixed step 3 - unless MAYA_NC_MTP_EXPERTS_LEAD names a share)
             if (helper_draft_ && mopt.mtp_lead_exp_pct < 0) { mopt.mtp_lead_exp_pct = 0; }
+            // MAYA_NC_MTP_EXPERTS_POOL=pct (MAYA_NC_TP_MIXED=1): at most that share of the MTP block's experts in the
+            // helper's pool, its hottest by the profile; the rest go to the RAM / NVMe tiers and their pool bytes to
+            // the trunk's experts
+            mopt.mtp_pool_exp_pct     = env_pct("MAYA_NC_MTP_EXPERTS_POOL");
             mopt.expert_cache_mib     = opt.expert_cache_mib;
 
             // Pre-reserve dynamic batch_max_ workspace headroom for HIP mixed-GPU prefill (up to 512)
