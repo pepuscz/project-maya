@@ -9075,6 +9075,28 @@ __device__ __forceinline__ const uint8_t * kv_row_ptr(const uint8_t * vram_base,
     }
     return vram_base + (size_t) row * rb;
 }
+// MAYA_NC_KV_IDX_RESIDENT: the indexer keys keep a VRAM ring of idx_res rows as K/V do with --kv-resident (row r
+// at slot r % idx_res while r >= n_stored - idx_res), every row also in host memory (idx_ram). idx_nst = rows
+// stored once the batch is stored, less *d_pos0 when the kernel reads the position from the device.
+// idx_res == 0: row r at idx_vram + r * rb, as before.
+__device__ __forceinline__ int64_t nc_idx_ring_lo(int64_t idx_res, int64_t idx_nst, const int64_t * d_pos0) {
+    if (idx_res <= 0) { return 0; }
+    const int64_t nst = idx_nst + (d_pos0 ? *d_pos0 : 0);
+    return (nst > idx_res) ? (nst - idx_res) : 0;
+}
+__device__ __forceinline__ const uint8_t * nc_idx_row(const uint8_t * idx_vram, const uint8_t * idx_ram,
+                                                      int64_t idx_res, int64_t ring_lo, int64_t lo_slot,
+                                                      int64_t row, size_t rb) {
+    if (idx_res > 0) {
+        if (row >= ring_lo) {
+            int64_t s = lo_slot + (row - ring_lo);  // == row % idx_res (row - ring_lo < idx_res)
+            if (s >= idx_res) { s -= idx_res; }
+            return idx_vram + (size_t) s * rb;
+        }
+        return idx_ram + (size_t) row * rb;
+    }
+    return idx_vram + (size_t) row * rb;
+}
 __device__ __forceinline__ float kv_read_elem_row(const uint8_t * row_ptr, int mode, int dim, int i) {
     const int m = kv_effective_mode(mode, dim);
     if (m == 0) {
@@ -9218,8 +9240,13 @@ __device__ __forceinline__ uint32_t nc_float_to_ord(float f) {
 __global__ void indexer_scores_kernel(const float * __restrict__ idx_q, const float * __restrict__ idx_w,
                                       const uint8_t * __restrict__ idx_k_cache, float * __restrict__ scores,
                                       int n_vis_imm, int Ih, int Id, int mode,
-                                      const int64_t * __restrict__ d_pos0 = nullptr, int t_off = 0) {
+                                      const int64_t * __restrict__ d_pos0 = nullptr, int t_off = 0,
+                                      const uint8_t * __restrict__ idx_ram = nullptr, int64_t idx_res = 0,
+                                      int64_t idx_nst = 0) {
     const int n_vis = d_pos0 ? (int) (*d_pos0 + t_off + 1) : n_vis_imm;
+    const int64_t idx_lo      = nc_idx_ring_lo(idx_res, idx_nst, d_pos0);
+    const int64_t idx_lo_slot = (idx_res > 0) ? (idx_lo % idx_res) : 0;
+    const size_t  idx_rb      = kv_row_bytes_dev(mode, Id);
     if (Id <= 256) {
         // 1 warp (32 lanes) per key position: loads idx_k_cache[n] ONCE into registers instead of Ih times.
         const int warp_g = ((int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x) >> 5;
@@ -9229,14 +9256,15 @@ __global__ void indexer_scores_kernel(const float * __restrict__ idx_q, const fl
         for (int n = warp_g; n < n_vis; n += stride) {
             float kv[8];
             int cnt = 0;
+            const uint8_t * krow = nc_idx_row(idx_k_cache, idx_ram, idx_res, idx_lo, idx_lo_slot, n, idx_rb);
             if (m == 1) {
-                const __half * kr = reinterpret_cast<const __half *>(idx_k_cache) + (size_t) n * Id;
+                const __half * kr = reinterpret_cast<const __half *>(krow);
                 for (int i = lane; i < Id; i += 32, ++cnt) { kv[cnt] = __half2float(__ldg(&kr[i])); }
             } else if (m == 0) {
-                const float * kr = reinterpret_cast<const float *>(idx_k_cache) + (size_t) n * Id;
+                const float * kr = reinterpret_cast<const float *>(krow);
                 for (int i = lane; i < Id; i += 32, ++cnt) { kv[cnt] = __ldg(&kr[i]); }
             } else {
-                for (int i = lane; i < Id; i += 32, ++cnt) { kv[cnt] = kv_read_elem(idx_k_cache, mode, Id, n, i); }
+                for (int i = lane; i < Id; i += 32, ++cnt) { kv[cnt] = kv_read_elem_row(krow, mode, Id, i); }
             }
             float sc = 0.0f;
             for (int h = 0; h < Ih; ++h) {
@@ -9254,10 +9282,11 @@ __global__ void indexer_scores_kernel(const float * __restrict__ idx_q, const fl
     for (int n = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x; n < n_vis;
          n += (int) gridDim.x * (int) blockDim.x) {
         float sc = 0.0f;
+        const uint8_t * krow = nc_idx_row(idx_k_cache, idx_ram, idx_res, idx_lo, idx_lo_slot, n, idx_rb);
         for (int h = 0; h < Ih; ++h) {
             const float * q = idx_q + (size_t) h * Id;
             float         dot = 0.0f;
-            for (int i = 0; i < Id; ++i) { dot += q[i] * kv_read_elem(idx_k_cache, mode, Id, n, i); }
+            for (int i = 0; i < Id; ++i) { dot += q[i] * kv_read_elem_row(krow, mode, Id, i); }
             if (dot > 0.0f) { sc += idx_w[h] * dot; }
         }
         scores[n] = sc;
@@ -9500,7 +9529,9 @@ __global__ void attn_reduce_kernel(const float * __restrict__ scores, const uint
 // Batched indexer scores for B tokens in parallel (grid.y = t, 1 warp per key n).
 __global__ void indexer_scores_batch_kernel(const float * __restrict__ idx_q_all, const float * __restrict__ idx_w_all,
                                             const uint8_t * __restrict__ idx_k_cache, float * __restrict__ scores_all,
-                                            int64_t pos0, int n_ctx_stride, int Ih, int Id, int mode) {
+                                            int64_t pos0, int n_ctx_stride, int Ih, int Id, int mode,
+                                            const uint8_t * __restrict__ idx_ram = nullptr, int64_t idx_res = 0,
+                                            int64_t idx_nst = 0) {
     const int t      = (int) blockIdx.y;
     const int n_vis  = (int) (pos0 + (int64_t) t + 1);
     const int warp_g = ((int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x) >> 5;
@@ -9510,18 +9541,22 @@ __global__ void indexer_scores_batch_kernel(const float * __restrict__ idx_q_all
     const float * idx_q = idx_q_all + (size_t) t * (size_t) Ih * (size_t) Id;
     const float * idx_w = idx_w_all + (size_t) t * (size_t) Ih;
     float * scores = scores_all + (size_t) t * (size_t) n_ctx_stride;
+    const int64_t idx_lo      = nc_idx_ring_lo(idx_res, idx_nst, nullptr);
+    const int64_t idx_lo_slot = (idx_res > 0) ? (idx_lo % idx_res) : 0;
+    const size_t  idx_rb      = kv_row_bytes_dev(mode, Id);
 
     for (int n = warp_g; n < n_vis; n += stride) {
         float kv[8];
         int cnt = 0;
+        const uint8_t * krow = nc_idx_row(idx_k_cache, idx_ram, idx_res, idx_lo, idx_lo_slot, n, idx_rb);
         if (m == 1) {
-            const __half * kr = reinterpret_cast<const __half *>(idx_k_cache) + (size_t) n * Id;
+            const __half * kr = reinterpret_cast<const __half *>(krow);
             for (int i = lane; i < Id; i += 32, ++cnt) { kv[cnt] = __half2float(__ldg(&kr[i])); }
         } else if (m == 0) {
-            const float * kr = reinterpret_cast<const float *>(idx_k_cache) + (size_t) n * Id;
+            const float * kr = reinterpret_cast<const float *>(krow);
             for (int i = lane; i < Id; i += 32, ++cnt) { kv[cnt] = __ldg(&kr[i]); }
         } else {
-            for (int i = lane; i < Id; i += 32, ++cnt) { kv[cnt] = kv_read_elem(idx_k_cache, mode, Id, n, i); }
+            for (int i = lane; i < Id; i += 32, ++cnt) { kv[cnt] = kv_read_elem_row(krow, mode, Id, i); }
         }
         float sc = 0.0f;
         for (int h = 0; h < Ih; ++h) {
@@ -10311,7 +10346,9 @@ __global__ void indexer_scores_batch_tiled_f16_kernel(const float * __restrict__
                                                       const float * __restrict__ idx_w_all,
                                                       const uint8_t * __restrict__ idx_k_cache,
                                                       float * __restrict__ scores_all,
-                                                      int64_t pos0, int n_ctx_stride, int B) {
+                                                      int64_t pos0, int n_ctx_stride, int B,
+                                                      const uint8_t * __restrict__ idx_ram = nullptr,
+                                                      int64_t idx_res = 0, int64_t idx_nst = 0) {
     __shared__ float sh_iq[8][4][128];
     __shared__ float sh_iw[8][4];
 
@@ -10332,8 +10369,9 @@ __global__ void indexer_scores_batch_tiled_f16_kernel(const float * __restrict__
     const int max_n = (int) (pos0 + (int64_t) (t_base + bt));
     if (n >= max_n) { return; }
 
+    const int64_t idx_lo = nc_idx_ring_lo(idx_res, idx_nst, nullptr);
     const uint2 kv2 = reinterpret_cast<const uint2 *>(
-        reinterpret_cast<const __half *>(idx_k_cache) + (size_t) n * 128u)[lane];
+        nc_idx_row(idx_k_cache, idx_ram, idx_res, idx_lo, (idx_res > 0) ? (idx_lo % idx_res) : 0, n, 256u))[lane];
     const __half * kh = reinterpret_cast<const __half *>(&kv2);
     const float k0 = __half2float(kh[0]);
     const float k1 = __half2float(kh[1]);
@@ -11247,22 +11285,23 @@ __global__ void moe_down_slot_mxfp4_grouped_wmma_kernel(const uint8_t * __restri
 static constexpr int kMqaSplits = 16;
 static constexpr int kTopkMaxP  = 128;
 
-__device__ __forceinline__ void nc_load_idx_k_128_lane4(
-        const uint8_t * __restrict__ idx_k_cache, int n, int m, int lane,
+// Loads lane's 4 values of the Id == 128 indexer key row at row_p (row bytes 256 F16 / 512 F32 / 136 Q8_0).
+__device__ __forceinline__ void nc_load_idx_k_128_lane4_row(
+        const uint8_t * __restrict__ row_p, int m, int lane,
         float & k0, float & k1, float & k2, float & k3) {
     if (m == 1) {
-        const uint2 raw = __ldg(&reinterpret_cast<const uint2 *>(idx_k_cache + (size_t) n * 256u)[lane]);
+        const uint2 raw = __ldg(&reinterpret_cast<const uint2 *>(row_p)[lane]);
         const __half2 * h2 = reinterpret_cast<const __half2 *>(&raw);
         const float2 f0 = __half22float2(h2[0]);
         const float2 f1 = __half22float2(h2[1]);
         k0 = f0.x; k1 = f0.y; k2 = f1.x; k3 = f1.y;
     } else if (m == 0) {
-        const float4 f4 = __ldg(&reinterpret_cast<const float4 *>(idx_k_cache + (size_t) n * 512u)[lane]);
+        const float4 f4 = __ldg(&reinterpret_cast<const float4 *>(row_p)[lane]);
         k0 = f4.x; k1 = f4.y; k2 = f4.z; k3 = f4.w;
     } else {
         // Q8_0 row = 4 * 34 B = 136 B = 34 x uint32_t (8-byte aligned).
         // Load all 34 words coalesced across the 32-lane warp and permute into each lane's scale + 4 int8s.
-        const uint32_t * row_u32 = reinterpret_cast<const uint32_t *>(idx_k_cache + (size_t) n * 136u);
+        const uint32_t * row_u32 = reinterpret_cast<const uint32_t *>(row_p);
         const uint32_t w0      = __ldg(&row_u32[lane]);
         const uint32_t w_extra = (lane < 2) ? __ldg(&row_u32[32 + lane]) : 0u;
         const uint32_t w32     = __shfl_sync(0xffffffffu, w_extra, 0);
@@ -11304,7 +11343,8 @@ __global__ void indexer_scores_decode_128_h4_kernel(
         const uint8_t * __restrict__ idx_k_cache, float * __restrict__ scores,
         int n_vis_base, int t_base, int mode,
         uint32_t * __restrict__ g_hist, int n_sel,
-        const int64_t * __restrict__ d_pos0 = nullptr) {
+        const int64_t * __restrict__ d_pos0 = nullptr,
+        const uint8_t * __restrict__ idx_ram = nullptr, int64_t idx_res = 0, int64_t idx_nst = 0) {
     __shared__ uint32_t sh_hist[2048];
     const int tid   = (int) threadIdx.x;
     const int warp  = tid >> 5;
@@ -11330,11 +11370,15 @@ __global__ void indexer_scores_decode_128_h4_kernel(
     const int n_warps = (int) blockDim.x >> 5;
     const int wid     = (int) blockIdx.x * n_warps + warp;
     const int stride  = (int) gridDim.x * n_warps;
+    const size_t  idx_rb      = kv_row_bytes_dev(m, 128);
+    const int64_t idx_lo      = nc_idx_ring_lo(idx_res, idx_nst, d_pos0);
+    const int64_t idx_lo_slot = (idx_res > 0) ? (idx_lo % idx_res) : 0;
 
     uint32_t z_cnt = 0u;
     for (int n = wid; n < n_vis; n += stride) {
         float k0, k1, k2, k3;
-        nc_load_idx_k_128_lane4(idx_k_cache, n, m, lane, k0, k1, k2, k3);
+        nc_load_idx_k_128_lane4_row(nc_idx_row(idx_k_cache, idx_ram, idx_res, idx_lo, idx_lo_slot, n, idx_rb),
+                                    m, lane, k0, k1, k2, k3);
 
         float d0 = q0.x * k0 + q0.y * k1 + q0.z * k2 + q0.w * k3;
         float d1 = q1.x * k0 + q1.y * k1 + q1.z * k2 + q1.w * k3;
@@ -11381,7 +11425,9 @@ __global__ void indexer_scores_decode_128_h4_kernel(
 __global__ void indexer_scores_fast_128_kernel(const float * __restrict__ idx_q, const float * __restrict__ idx_w,
                                                const uint8_t * __restrict__ idx_k_cache, float * __restrict__ scores,
                                                int score_stride, int T, int n_vis_base, int t_base, int Ih, int mode,
-                                               const int64_t * __restrict__ d_pos0 = nullptr) {
+                                               const int64_t * __restrict__ d_pos0 = nullptr,
+                                               const uint8_t * __restrict__ idx_ram = nullptr, int64_t idx_res = 0,
+                                               int64_t idx_nst = 0) {
     extern __shared__ float sh[];
     float * sh_q = sh;
     float * sh_w = sh_q + (size_t) T * (size_t) Ih * 128u;
@@ -11400,10 +11446,14 @@ __global__ void indexer_scores_fast_128_kernel(const float * __restrict__ idx_q,
     const int n_warps  = (int) blockDim.x >> 5;
     const int wid      = (int) blockIdx.x * n_warps + warp;
     const int stride   = (int) gridDim.x * n_warps;
+    const size_t  idx_rb      = kv_row_bytes_dev(m, 128);
+    const int64_t idx_lo      = nc_idx_ring_lo(idx_res, idx_nst, d_pos0);
+    const int64_t idx_lo_slot = (idx_res > 0) ? (idx_lo % idx_res) : 0;
 
     for (int n = wid; n < n_vis_mx; n += stride) {
         float k0, k1, k2, k3;
-        nc_load_idx_k_128_lane4(idx_k_cache, n, m, lane, k0, k1, k2, k3);
+        nc_load_idx_k_128_lane4_row(nc_idx_row(idx_k_cache, idx_ram, idx_res, idx_lo, idx_lo_slot, n, idx_rb),
+                                    m, lane, k0, k1, k2, k3);
         if (Ih == 4) {
             for (int t = 0; t < T; ++t) {
                 if (n < n_vis0 + t) {
@@ -11475,7 +11525,9 @@ __global__ void indexer_scores_fast_128_kernel(const float * __restrict__ idx_q,
 template <int MODE>
 __global__ void indexer_scores_wmma_128_kernel(const float * __restrict__ idx_q, const float * __restrict__ idx_w,
                                                const uint8_t * __restrict__ idx_k_cache, float * __restrict__ scores,
-                                               int score_stride, int T, int n_vis_base) {
+                                               int score_stride, int T, int n_vis_base,
+                                               const uint8_t * __restrict__ idx_ram = nullptr, int64_t idx_res = 0,
+                                               int64_t idx_nst = 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
     __trap();
 #else
@@ -11494,6 +11546,8 @@ __global__ void indexer_scores_wmma_128_kernel(const float * __restrict__ idx_q,
     const int m_t  = (T - t0 < 16) ? (T - t0) : 16;
     const int n_mx = n_vis_base + t0 + m_t - 1;
     if (n0 >= n_mx) { return; }
+    const int64_t idx_lo      = nc_idx_ring_lo(idx_res, idx_nst, nullptr);
+    const int64_t idx_lo_slot = (idx_res > 0) ? (idx_lo % idx_res) : 0;
 
     const int tid   = (int) threadIdx.x;
     const int warp  = tid >> 5;
@@ -11522,10 +11576,12 @@ __global__ void indexer_scores_wmma_128_kernel(const float * __restrict__ idx_q,
             const int gn = n0 + kr;
             uint4 kv = make_uint4(0u, 0u, 0u, 0u);
             if (gn < n_mx) {
+                const uint8_t * krow = nc_idx_row(idx_k_cache, idx_ram, idx_res, idx_lo, idx_lo_slot, gn,
+                                                  (MODE == 1) ? 256u : 136u);
                 if constexpr (MODE == 1) {
-                    kv = __ldg(reinterpret_cast<const uint4 *>(idx_k_cache + (size_t) gn * 256u + (size_t) (b * 32 + c8) * 2u));
+                    kv = __ldg(reinterpret_cast<const uint4 *>(krow + (size_t) (b * 32 + c8) * 2u));
                 } else {
-                    kv = nc_load_kv_q8_8(idx_k_cache + (size_t) gn * 136u + (size_t) b * 34u, c8);
+                    kv = nc_load_kv_q8_8(krow + (size_t) b * 34u, c8);
                 }
             }
             *reinterpret_cast<uint4 *>(sm.ab.K + kr * 40 + c8) = kv;
@@ -11593,7 +11649,9 @@ __global__ void indexer_scores_wmma_128_kernel(const float * __restrict__ idx_q,
 template <int MODE>
 __global__ void indexer_scores_wmma_128_m32_kernel(const float * __restrict__ idx_q, const float * __restrict__ idx_w,
                                                    const uint8_t * __restrict__ idx_k_cache, float * __restrict__ scores,
-                                                   int score_stride, int T, int n_vis_base) {
+                                                   int score_stride, int T, int n_vis_base,
+                                                   const uint8_t * __restrict__ idx_ram = nullptr,
+                                                   int64_t idx_res = 0, int64_t idx_nst = 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
     __trap();
 #else
@@ -11612,6 +11670,8 @@ __global__ void indexer_scores_wmma_128_m32_kernel(const float * __restrict__ id
     const int m_t  = (T - t0 < 32) ? (T - t0) : 32;
     const int n_mx = n_vis_base + t0 + m_t - 1;
     if (n0 >= n_mx) { return; }
+    const int64_t idx_lo      = nc_idx_ring_lo(idx_res, idx_nst, nullptr);
+    const int64_t idx_lo_slot = (idx_res > 0) ? (idx_lo % idx_res) : 0;
 
     const int tid   = (int) threadIdx.x;
     const int warp  = tid >> 5;
@@ -11642,10 +11702,12 @@ __global__ void indexer_scores_wmma_128_m32_kernel(const float * __restrict__ id
             const int gn = n0 + kr;
             uint4 kv = make_uint4(0u, 0u, 0u, 0u);
             if (gn < n_mx) {
+                const uint8_t * krow = nc_idx_row(idx_k_cache, idx_ram, idx_res, idx_lo, idx_lo_slot, gn,
+                                                  (MODE == 1) ? 256u : 136u);
                 if constexpr (MODE == 1) {
-                    kv = __ldg(reinterpret_cast<const uint4 *>(idx_k_cache + (size_t) gn * 256u + (size_t) (b * 32 + c8) * 2u));
+                    kv = __ldg(reinterpret_cast<const uint4 *>(krow + (size_t) (b * 32 + c8) * 2u));
                 } else {
-                    kv = nc_load_kv_q8_8(idx_k_cache + (size_t) gn * 136u + (size_t) b * 34u, c8);
+                    kv = nc_load_kv_q8_8(krow + (size_t) b * 34u, c8);
                 }
             }
             *reinterpret_cast<uint4 *>(sm.ab.K + kr * 40 + c8) = kv;
@@ -11717,7 +11779,9 @@ __global__ void indexer_scores_wmma_128_m32_kernel(const float * __restrict__ id
 #elif defined(MAYA_USE_HIP) && defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
 __global__ void indexer_scores_wmma_128_f16_kernel(const float * __restrict__ idx_q, const float * __restrict__ idx_w,
                                                    const uint8_t * __restrict__ idx_k_cache, float * __restrict__ scores,
-                                                   int score_stride, int T, int n_vis_base) {
+                                                   int score_stride, int T, int n_vis_base,
+                                                   const uint8_t * __restrict__ idx_ram = nullptr,
+                                                   int64_t idx_res = 0, int64_t idx_nst = 0) {
     // RDNA4 reads 16-byte fragments from this union
     alignas(kHipFragElems == 8 ? 16 : 4) __shared__ union {
         struct {
@@ -11733,6 +11797,8 @@ __global__ void indexer_scores_wmma_128_f16_kernel(const float * __restrict__ id
     const int m_t  = (T - t0 < 16) ? (T - t0) : 16;
     const int n_mx = n_vis_base + t0 + m_t - 1;
     if (n0 >= n_mx) { return; }
+    const int64_t idx_lo      = nc_idx_ring_lo(idx_res, idx_nst, nullptr);
+    const int64_t idx_lo_slot = (idx_res > 0) ? (idx_lo % idx_res) : 0;
 
     const int tid   = (int) threadIdx.x;
     const int warp  = tid >> 5;
@@ -11758,7 +11824,9 @@ __global__ void indexer_scores_wmma_128_f16_kernel(const float * __restrict__ id
             const int c8 = (tid & 3) * 8;
             const int gn = n0 + kr;
             const uint4 kv = (gn < n_mx)
-                ? __ldg(reinterpret_cast<const uint4 *>(idx_k_cache + (size_t) gn * 256u + (size_t) (b * 32 + c8) * 2u))
+                ? __ldg(reinterpret_cast<const uint4 *>(
+                      nc_idx_row(idx_k_cache, idx_ram, idx_res, idx_lo, idx_lo_slot, gn, 256u) +
+                      (size_t) (b * 32 + c8) * 2u))
                 : make_uint4(0u, 0u, 0u, 0u);
             *reinterpret_cast<uint4 *>(sm.ab.K + kr * 40 + c8) = kv;
         }
@@ -19803,9 +19871,18 @@ class cuda_backend final : public backend {
                 host_kv_cap = std::min<uint64_t>(host_kv_cap, pin_lim / 2u);
             }
 #endif
+            // MAYA_NC_KV_IDX_RESIDENT=N (with the indexer keys in RAM): a VRAM ring of the last N positions'
+            // indexer keys, as --kv-resident keeps for K/V; RAM still holds every position (the ring is refilled
+            // from it when a sequence is cut back)
+            int64_t idx_res_req = 0;
+            if (const char * ie = std::getenv("MAYA_NC_KV_IDX_RESIDENT"); ie && *ie) {
+                char * end = nullptr;
+                const long long v = std::strtoll(ie, &end, 10);
+                if (end != ie && v > 0) { idx_res_req = std::min<int64_t>((int64_t) v, (int64_t) n_ctx_); }
+            }
             auto kv_vram_per_layer = [&](int64_t R, bool idx_host) -> uint64_t {
                 return (kv_buf_bytes_for(R, D_) + kv_buf_bytes_for(R, Vd_) +
-                        (idx_host ? 0ull : kv_full_i_b)) * (uint64_t) n_seq_max_;
+                        (idx_host ? idx_buf_bytes_for(idx_res_req) : kv_full_i_b)) * (uint64_t) n_seq_max_;
             };
             auto kv_ram_per_layer = [&](bool idx_host) -> uint64_t {
                 return (kv_full_k_b + kv_full_v_b + (idx_host ? kv_full_i_b : 0ull)) * (uint64_t) n_seq_max_;
@@ -19814,6 +19891,7 @@ class cuda_backend final : public backend {
                 kv_stream_on_ = true;
                 kv_res_       = R;
                 kv_idx_host_  = idx_host;
+                idx_res_      = idx_host ? idx_res_req : 0;
                 const uint64_t new_kv_vram_layer = kv_vram_per_layer(R, idx_host);
                 const uint64_t old_kv_vram_layer = kv_state_bytes;
                 const uint64_t saved_per_layer = old_kv_vram_layer > new_kv_vram_layer
@@ -19842,11 +19920,12 @@ class cuda_backend final : public backend {
                     if (n_moe_all > 0) { avg_pair = total_exp_bytes / (n_moe_all * (uint64_t) n_exp_); }
                 }
                 const uint64_t est_slots = avg_pair > 0 ? (total_saved / avg_pair) : 0ull;
+                const std::string idx_at = idx_where();
                 std::fprintf(stderr,
                              "nemochonk: kv-streaming ON (%s, window=%lld/%lld, idx=%s): KV VRAM %.2f GiB "
                              "(was %.2f GiB, +%.2f GiB -> ~%llu expert slots), KV RAM %.2f GiB\n",
                              reason, (long long) kv_res_, (long long) n_ctx_,
-                             kv_idx_host_ ? "ram" : "vram",
+                             idx_at.c_str(),
                              (double) total_new_vram / (double) (1ull << 30),
                              (double) total_old_vram / (double) (1ull << 30),
                              (double) total_saved / (double) (1ull << 30),
@@ -19933,6 +20012,10 @@ class cuda_backend final : public backend {
                         }
                     }
                 }
+            }
+            if (idx_res_req > 0 && idx_res_ == 0) {
+                std::fprintf(stderr, "nemochonk: MAYA_NC_KV_IDX_RESIDENT=%lld not used: it needs the indexer keys in RAM "
+                                     "(kv streaming with MAYA_NC_KV_IDX_HOST=1)\n", (long long) idx_res_req);
             }
         }
         const size_t qkv_sz = (size_t) std::max<int64_t>({hp.gdp_channels(), H_ * D_, H_ * Vd_, 2 * E_, 1});
@@ -25202,7 +25285,7 @@ class cuda_backend final : public backend {
             }
             if (mtp_) { desc += " +MTP"; }
             if (kv_auto_ || kv_stream_on_) {
-                desc += " [kv: " + kv_str_ + (kv_stream_on_ ? ("/stream " + std::to_string(kv_res_) + ", idx=" + (kv_idx_host_ ? "ram" : "vram")) : "") + "]";
+                desc += " [kv: " + kv_str_ + (kv_stream_on_ ? ("/stream " + std::to_string(kv_res_) + ", idx=" + idx_where()) : "") + "]";
             }
 #if defined(MAYA_USE_SYCL)
             desc += " [" + ::maya::sycl_compat::nc::gemm_product_line() + "]";
@@ -25233,7 +25316,7 @@ class cuda_backend final : public backend {
             desc += "]";
             if (mtp_) { desc += " +MTP"; }
             if (kv_auto_ || kv_stream_on_) {
-                desc += " [kv: " + kv_str_ + (kv_stream_on_ ? ("/stream " + std::to_string(kv_res_) + ", idx=" + (kv_idx_host_ ? "ram" : "vram")) : "") + "]";
+                desc += " [kv: " + kv_str_ + (kv_stream_on_ ? ("/stream " + std::to_string(kv_res_) + ", idx=" + idx_where()) : "") + "]";
             }
             info_.description = desc;
         } else {
@@ -25290,7 +25373,7 @@ class cuda_backend final : public backend {
             if (kv_auto_ || kv_stream_on_) {
                 std::string ktag = " [kv: " + kv_str_;
                 if (kv_stream_on_) {
-                    ktag += "/stream " + std::to_string(kv_res_) + ", idx=" + (kv_idx_host_ ? "ram" : "vram");
+                    ktag += "/stream " + std::to_string(kv_res_) + ", idx=" + idx_where();
                 }
                 ktag += "]";
                 desc += ktag;
@@ -25694,7 +25777,8 @@ class cuda_backend final : public backend {
                 r.sequences += (uint64_t) n * (rb_kv + rb_i);
                 if (kv_stream_on_) {
                     const uint64_t nv = (uint64_t) std::min<int64_t>(n, kv_res_);
-                    seq_vram += nv * rb_kv + (kv_idx_host_ ? 0ull : (uint64_t) n * rb_i);
+                    const uint64_t ni = kv_idx_host_ ? (uint64_t) std::min<int64_t>(n, idx_res_) : (uint64_t) n;
+                    seq_vram += nv * rb_kv + ni * rb_i;
                     seq_ram  += (uint64_t) n * rb_kv + (kv_idx_host_ ? (uint64_t) n * rb_i : 0ull);
                 } else {
                     seq_vram += (uint64_t) n * (rb_kv + rb_i);
@@ -25723,7 +25807,7 @@ class cuda_backend final : public backend {
         const uint64_t kv_full_kv_b = kv_buf_bytes_for((int64_t) n_ctx_, D_) + kv_buf_bytes_for((int64_t) n_ctx_, Vd_);
         const uint64_t kv_res_kv_b  = kv_stream_on_ ? (kv_buf_bytes_for(kv_res_, D_) + kv_buf_bytes_for(kv_res_, Vd_)) : kv_full_kv_b;
         const uint64_t kv_idx_b     = idx_buf_bytes_for((int64_t) n_ctx_);
-        const uint64_t kv_layer_b     = kv_res_kv_b + (kv_idx_host_ ? 0ull : kv_idx_b);
+        const uint64_t kv_layer_b     = kv_res_kv_b + (kv_idx_host_ ? idx_buf_bytes_for(idx_res_) : kv_idx_b);
         const uint64_t kv_ram_layer_b = (kv_stream_on_ ? kv_full_kv_b : 0ull) + (kv_idx_host_ ? kv_idx_b : 0ull);
         for (size_t di = 0; di < devs_.size(); ++di) {
             const DevCtx & d = devs_[di];
@@ -26008,7 +26092,12 @@ class cuda_backend final : public backend {
                 NCCK(cudaDeviceSynchronize());
                 std::memcpy(kb.h_k, ka.h_k, (size_t) n_rows * rb_k);
                 std::memcpy(kb.h_v, ka.h_v, (size_t) n_rows * rb_v);
-                if (kv_idx_host_) {
+                if (ka.hd_idx_k) {
+                    const int64_t ni = std::min<int64_t>(n_rows, idx_res_);
+                    NCCK(cudaMemcpy(kb.idx_k, ka.idx_k, (size_t) ni * rb_i, cudaMemcpyDeviceToDevice));
+                    NCCK(cudaDeviceSynchronize());
+                    std::memcpy(kb.h_idx_k, ka.h_idx_k, (size_t) n_rows * rb_i);
+                } else if (kv_idx_host_) {
                     std::memcpy(kb.h_idx_k, ka.h_idx_k, (size_t) n_rows * rb_i);
                 } else {
                     NCCK(cudaMemcpy(kb.idx_k, ka.idx_k, (size_t) n_rows * rb_i, cudaMemcpyDeviceToDevice));
@@ -26673,6 +26762,7 @@ class cuda_backend final : public backend {
             int di = 0;
             uint8_t * k = nullptr, * v = nullptr, * idx_k = nullptr;
             uint8_t * h_k = nullptr, * h_v = nullptr, * hd_k = nullptr, * hd_v = nullptr, * h_idx_k = nullptr;
+            uint8_t * hd_idx_k = nullptr;  // MAYA_NC_KV_IDX_RESIDENT: idx_k = VRAM ring, h_idx_k / hd_idx_k = all rows
             int64_t n = 0;
         };
         std::vector<GdpSt> gdp;
@@ -26715,6 +26805,10 @@ class cuda_backend final : public backend {
                                       (uint64_t) cap_rows * (uint64_t) kv_row_bytes(2, dim));
         }
         return (uint64_t) cap_rows * (uint64_t) kv_row_bytes(kv_mode_, dim);
+    }
+    std::string idx_where() const {
+        if (!kv_idx_host_) { return "vram"; }
+        return idx_res_ > 0 ? "ram+vram " + std::to_string(idx_res_) : std::string("ram");
     }
     uint64_t idx_buf_bytes_for(int64_t cap_rows) const {
         if (cap_rows <= 0) { return 0; }
@@ -26843,6 +26937,7 @@ class cuda_backend final : public backend {
     bool kv_stream_on_ = false;
     int64_t kv_res_ = 0;
     bool kv_idx_host_ = false;
+    int64_t idx_res_ = 0;  // MAYA_NC_KV_IDX_RESIDENT (with kv_idx_host_): the indexer keys' VRAM ring rows, 0 = none
     uint64_t kv_ram_planned_bytes_ = 0;
     bool     kv_ram_in_helper_margin_ = false;  // (the helper's pool already gave that RAM up: not the RAM tier too)
     std::string kv_str_;
@@ -28081,6 +28176,18 @@ class cuda_backend final : public backend {
     }
 
     void restore_kv_ring_slots(SeqGpu::KvSt & kv, int64_t keep_len, int64_t old_len, int mode, cudaStream_t stream = 0) {
+        if (kv_stream_on_ && kv.hd_idx_k && idx_res_ > 0 && keep_len < old_len && keep_len > 0) {
+            // MAYA_NC_KV_IDX_RESIDENT ring of the indexer keys: refill the slots the cut rows took, as for K/V
+            const int64_t i_old_lo = (old_len > idx_res_) ? (old_len - idx_res_) : 0;
+            const int64_t i_new_lo = (keep_len > idx_res_) ? (keep_len - idx_res_) : 0;
+            const int64_t i_r_end  = std::min<int64_t>(keep_len, i_old_lo);
+            if (i_new_lo < i_r_end) {
+                const int i_blocks = (int) std::min<int64_t>(i_r_end - i_new_lo, 4096);
+                kv_restore_ring_kernel<<<i_blocks, 256, 0, stream>>>(kv.idx_k, kv.hd_idx_k, i_new_lo, i_r_end, idx_res_,
+                                                                     kv_row_bytes(idx_kv_mode(), Id_));
+                NCCK(cudaGetLastError());
+            }
+        }
         if (!kv_stream_on_ || kv_res_ <= 0 || keep_len >= old_len || keep_len <= 0) { return; }
         const int64_t old_lo = (old_len > kv_res_) ? (old_len - kv_res_) : 0;
         const int64_t new_lo = (keep_len > kv_res_) ? (keep_len - kv_res_) : 0;
@@ -28208,7 +28315,15 @@ class cuda_backend final : public backend {
                 if (hkb) { std::memset(kv.h_k, 0, hkb); }
                 if (hvb) { std::memset(kv.h_v, 0, hvb); }
             }
-            if (kv_idx_host_) {
+            if (kv_idx_host_ && idx_res_ > 0) {
+                // MAYA_NC_KV_IDX_RESIDENT: VRAM ring of idx_res_ rows + every row in pinned RAM (as K/V stream)
+                const size_t irb = (size_t) idx_buf_bytes_for(idx_res_);
+                NCCK(cudaHostAlloc(&kv.h_idx_k, ib ? ib : 1u, kv_host_flags));
+                NCCK(cudaHostGetDevicePointer(&kv.hd_idx_k, kv.h_idx_k, 0));
+                if (ib) { std::memset(kv.h_idx_k, 0, ib); }
+                NCCK(cudaMalloc(&kv.idx_k, irb ? irb : 1u));
+                if (irb) { NCCK(cudaMemset(kv.idx_k, 0, irb)); }
+            } else if (kv_idx_host_) {
                 NCCK(cudaHostAlloc(&kv.h_idx_k, ib ? ib : 1u, kv_host_flags));
                 NCCK(cudaHostGetDevicePointer(&kv.idx_k, kv.h_idx_k, 0));
                 if (ib) { std::memset(kv.h_idx_k, 0, ib); }
@@ -28300,7 +28415,13 @@ class cuda_backend final : public backend {
             if (kv.v) { cudaFree(kv.v); kv.v = nullptr; }
             if (kv.h_k) { cudaFreeHost(kv.h_k); kv.h_k = nullptr; kv.hd_k = nullptr; }
             if (kv.h_v) { cudaFreeHost(kv.h_v); kv.h_v = nullptr; kv.hd_v = nullptr; }
-            if (kv.h_idx_k) {
+            if (kv.hd_idx_k) {
+                cudaFreeHost(kv.h_idx_k);
+                kv.h_idx_k = nullptr;
+                kv.hd_idx_k = nullptr;
+                if (kv.idx_k) { cudaFree(kv.idx_k); }
+                kv.idx_k = nullptr;
+            } else if (kv.h_idx_k) {
                 cudaFreeHost(kv.h_idx_k);
                 kv.h_idx_k = nullptr;
                 kv.idx_k = nullptr;
@@ -28731,6 +28852,20 @@ class cuda_backend final : public backend {
             }
             if (kv_idx_host_) {
                 std::memcpy(kv.h_idx_k, src_i, ib);
+                if (kv.hd_idx_k && idx_res_ > 0) {
+                    // MAYA_NC_KV_IDX_RESIDENT: the VRAM ring takes the last idx_res_ rows (row r at slot r % idx_res_)
+                    const int64_t ring_lo = (n_rows > idx_res_) ? (n_rows - idx_res_) : 0;
+                    const int64_t count   = n_rows - ring_lo;
+                    const int64_t slot0   = ring_lo % idx_res_;
+                    const int64_t n1      = std::min<int64_t>(count, idx_res_ - slot0);
+                    const int64_t n2      = count - n1;
+                    NCCK(cudaMemcpy(kv.idx_k + (size_t) slot0 * rb_i, kv.h_idx_k + (size_t) ring_lo * rb_i,
+                                    (size_t) n1 * rb_i, cudaMemcpyHostToDevice));
+                    if (n2 > 0) {
+                        NCCK(cudaMemcpy(kv.idx_k, kv.h_idx_k + (size_t) (ring_lo + n1) * rb_i,
+                                        (size_t) n2 * rb_i, cudaMemcpyHostToDevice));
+                    }
+                }
             } else {
                 NCCK(cudaMemcpy(kv.idx_k, src_i, ib, cudaMemcpyHostToDevice));
             }
@@ -34341,6 +34476,11 @@ class cuda_backend final : public backend {
         const uint8_t * k_ram    = kv_stream_on_ ? kv.hd_k : nullptr;
         const uint8_t * v_ram    = kv_stream_on_ ? kv.hd_v : nullptr;
         const int64_t   kv_res   = kv_stream_on_ ? kv_res_ : 0;
+        // MAYA_NC_KV_IDX_RESIDENT: the indexer keys' VRAM ring (idx_res rows, rows below its window from idx_ram);
+        // idx_nst = rows stored after this call's store (less *d_pos0 when the kernels read it)
+        const uint8_t * idx_ram  = kv.hd_idx_k;
+        const int64_t   idx_res  = kv.hd_idx_k ? idx_res_ : 0;
+        const int64_t   idx_nst  = use_d_pos0 ? (int64_t) T : pos0 + (int64_t) T;
         const int       qdim_loc = H_loc * (int) D_;
         const int       adim_loc = H_loc * (int) Vd_;
         const int       iqdim    = (int) (Ih_ * Id_);
@@ -34389,22 +34529,26 @@ class cuda_backend final : public backend {
                             if (idx_mode == 1) {
                                 indexer_scores_wmma_128_m32_kernel<1><<<igrid, 256, 0, st>>>(
                                     w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
-                                    kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
+                                    kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1),
+                                    idx_ram, idx_res, idx_nst);
                             } else {
                                 indexer_scores_wmma_128_m32_kernel<2><<<igrid, 256, 0, st>>>(
                                     w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
-                                    kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
+                                    kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1),
+                                    idx_ram, idx_res, idx_nst);
                             }
                         } else {
                             const dim3 igrid((unsigned) grid_for(n_vis_mx, 64), (unsigned) grid_for(tb, 16), 1u);
                             if (idx_mode == 1) {
                                 indexer_scores_wmma_128_kernel<1><<<igrid, 256, 0, st>>>(
                                     w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
-                                    kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
+                                    kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1),
+                                    idx_ram, idx_res, idx_nst);
                             } else {
                                 indexer_scores_wmma_128_kernel<2><<<igrid, 256, 0, st>>>(
                                     w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
-                                    kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
+                                    kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1),
+                                    idx_ram, idx_res, idx_nst);
                             }
                         }
                         NCCK(cudaGetLastError());
@@ -34414,7 +34558,8 @@ class cuda_backend final : public backend {
                         indexer_scores_wmma_128_f16_kernel<<<dim3((unsigned) grid_for(n_vis_mx, 64),
                                                                   (unsigned) grid_for(tb, 16), 1u), 256, 0, st>>>(
                             w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
-                            kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
+                            kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1),
+                            idx_ram, idx_res, idx_nst);
                         NCCK(cudaGetLastError());
                     } else
 #endif
@@ -34425,7 +34570,7 @@ class cuda_backend final : public backend {
                         indexer_scores_decode_128_h4_kernel<<<idx_blocks, 256, 0, st>>>(
                             w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
                             kv.idx_k, w.scores_idx, (int) (pos0 + t0 + 1), t0, idx_mode,
-                            fuse_p0 ? w.idx_topk_hist : nullptr, (int) topk_, d_p);
+                            fuse_p0 ? w.idx_topk_hist : nullptr, (int) topk_, d_p, idx_ram, idx_res, idx_nst);
                         NCCK(cudaGetLastError());
                     } else {
                         const size_t sh_bytes = ((size_t) tb * (size_t) Ih_ * 128u + (size_t) tb * (size_t) Ih_) *
@@ -34435,7 +34580,7 @@ class cuda_backend final : public backend {
                         indexer_scores_fast_128_kernel<<<idx_blocks, 256, sh_bytes, st>>>(
                             w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
                             kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1), t0, (int) Ih_,
-                            idx_mode, d_p);
+                            idx_mode, d_p, idx_ram, idx_res, idx_nst);
                         NCCK(cudaGetLastError());
                     }
                     launch_indexer_topk(w, w.scores_idx, w.idx_score_stride, (int) (pos0 + t0 + 1), t0, tb,
@@ -34449,7 +34594,8 @@ class cuda_backend final : public backend {
                         int32_t *     sel_t      = w.sel + (size_t) tt * (size_t) topk_;
                         indexer_scores_kernel<<<idx_blocks, 256, 0, st>>>(
                             w.idx_q + (size_t) t * (size_t) iqdim, w.idx_w + (size_t) t * (size_t) Ih_,
-                            kv.idx_k, sc_t, (int) n_vis, (int) Ih_, (int) Id_, idx_mode, d_p, t);
+                            kv.idx_k, sc_t, (int) n_vis, (int) Ih_, (int) Id_, idx_mode, d_p, t,
+                            idx_ram, idx_res, idx_nst);
                         NCCK(cudaGetLastError());
                         indexer_topk_kernel<<<1, 256, 0, st>>>(sc_t, (int) n_vis, (int) topk_, sel_t, d_p, t);
                         NCCK(cudaGetLastError());
@@ -34635,11 +34781,14 @@ class cuda_backend final : public backend {
         kv_store_kernel<<<dim3((unsigned) grid_for((int) Vd_, 32), (unsigned) T, 1), 32, 0, st>>>(
             kv.v, w.v, (int) Vd_, mode, pos0, d_p, v_ram_w, kv_res, T);
         kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), (unsigned) T, 1), 32, 0, st>>>(
-            kv.idx_k, w.idx_k_norm, (int) Id_, idx_mode, pos0, d_p, nullptr, 0, T);
+            kv.idx_k, w.idx_k_norm, (int) Id_, idx_mode, pos0, d_p, kv.hd_idx_k, kv.hd_idx_k ? idx_res_ : 0, T);
         NCCK(cudaGetLastError());
         if (!use_d_pos0) { kv.n = pos0 + T; }
 
 #if defined(MAYA_USE_HIP)
+        const uint8_t * idx_ram_b = kv.hd_idx_k;  // MAYA_NC_KV_IDX_RESIDENT ring (see run_sparse_attn_core)
+        const int64_t   idx_res_b = kv.hd_idx_k ? idx_res_ : 0;
+        const int64_t   idx_nst_b = pos0 + (int64_t) T;
         static const bool no_hip_wmma_mqa = (env_flag("MAYA_NC_NO_HIP_WMMA_MQA") == 1);
         const int64_t ring_lo_batch = (kv_res > 0 && pos0 + (int64_t) T > kv_res)
                                           ? (pos0 + (int64_t) T - kv_res) : 0;
@@ -34687,20 +34836,20 @@ class cuda_backend final : public backend {
                             indexer_scores_wmma_128_f16_kernel<<<dim3((unsigned) grid_for(max_vis, 64),
                                                                       (unsigned) grid_for(B, 16), 1u), 256, 0, st>>>(
                                 w.idx_q + (size_t) t0 * iqdim, w.idx_w + (size_t) t0 * Ih_, kv.idx_k, w.scores_idx,
-                                w.idx_score_stride, B, (int) (p0 + 1));
+                                w.idx_score_stride, B, (int) (p0 + 1), idx_ram_b, idx_res_b, idx_nst_b);
                         } else
 #endif
                         {
                             indexer_scores_batch_tiled_f16_kernel<<<
                                 dim3((unsigned) grid_for(max_vis, 8), (unsigned) grid_for(B, 8), 1u), 256, 0, st>>>(
                                 w.idx_q + (size_t) t0 * iqdim, w.idx_w + (size_t) t0 * Ih_, kv.idx_k, w.scores_idx,
-                                p0, w.idx_score_stride, B);
+                                p0, w.idx_score_stride, B, idx_ram_b, idx_res_b, idx_nst_b);
                         }
                     } else {
                         const int idx_blocks = std::min(512, grid_for(max_vis, 8));
                         indexer_scores_batch_kernel<<<dim3((unsigned) idx_blocks, (unsigned) B, 1), 256, 0, st>>>(
                             w.idx_q + (size_t) t0 * iqdim, w.idx_w + (size_t) t0 * Ih_, kv.idx_k, w.scores_idx,
-                            p0, w.idx_score_stride, (int) Ih_, (int) Id_, idx_mode);
+                            p0, w.idx_score_stride, (int) Ih_, (int) Id_, idx_mode, idx_ram_b, idx_res_b, idx_nst_b);
                     }
                     NCCK(cudaGetLastError());
                     if (!no_hip_wmma_idx) {
@@ -35817,7 +35966,7 @@ class cuda_backend final : public backend {
         kv_store_kernel<<<dim3((unsigned) grid_for((int) Vd_, 32), (unsigned) T, 1), 32, 0, st>>>(
             kv.v, w.v, (int) Vd_, mode, pos0, d_p, v_ram_w, kv_res, T);
         kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), (unsigned) T, 1), 32, 0, st>>>(
-            kv.idx_k, w.idx_k_norm, (int) Id_, idx_mode, pos0, d_p, nullptr, 0, T);
+            kv.idx_k, w.idx_k_norm, (int) Id_, idx_mode, pos0, d_p, kv.hd_idx_k, kv.hd_idx_k ? idx_res_ : 0, T);
         NCCK(cudaGetLastError());
 
         run_sparse_attn_core(kv, w, (int) sh.h_n, pos0, T, use_sel, use_d_pos0, st, mode);
