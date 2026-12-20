@@ -19174,6 +19174,7 @@ struct LayerGpu {
     int                   last_T_recorded = 0;
     bool                  has_ids_pending = false;
     bool                  last_req_bf16   = false;
+    int                   last_req_slot   = -1;   // (the request's event: the lead's ev_req[slot]; -1: went by flag)
 
     float * attn_norm = nullptr, * hc_attn_read = nullptr, * hc_attn_write = nullptr, * hc_attn_ret = nullptr;
     float * ssm_conv_w = nullptr, * ssm_a = nullptr, * ssm_dt = nullptr, * ssm_norm = nullptr;
@@ -19265,6 +19266,11 @@ struct DevCtx {
     cudaEvent_t  ev_ar_done = nullptr;
     cudaEvent_t  ev_ar_rt_done = nullptr;
     cudaEvent_t  ev_ar_ffn_done = nullptr;
+    // MAYA_NC_TP_EXP_OVERLAP=1 (a lead card of MAYA_NC_TP_MIXED=1): the card's own routed experts of a MoE block on
+    // their own stream, beside the mixer (tpmx_experts_early); made once at load, null when the knob is off
+    cudaStream_t exp_stream = nullptr;
+    cudaEvent_t  ev_exp_fork = nullptr;
+    cudaEvent_t  ev_exp_join = nullptr;
     cudaEvent_t  ev_req[2]  = {nullptr, nullptr};
     cudaEvent_t  ev_done[2] = {nullptr, nullptr};
     cudaStream_t copy_d2h_stream = nullptr;
@@ -23710,6 +23716,7 @@ class cuda_backend final : public backend {
         // MAYA_NC_TP_FLAG_SYNC: after the tensor-parallel load (the exchange slots exist then; init_helper_exchange)
         if (tp_ && tp_mixed_) { init_tp_flags(); }
         if (tp_ && tp_mixed_) { init_decode_nosync(); }   // (MAYA_NC_DECODE_NOSYNC)
+        if (tp_ && tp_mixed_) { init_exp_overlap(); }     // (MAYA_NC_TP_EXP_OVERLAP, MAYA_NC_LAUNCH_FIRST)
         report_tp_nvme_blocks();
         weights_bytes_ = uploaded_vram;
         ram_bytes_ += ram_bytes_pinned;
@@ -26249,6 +26256,9 @@ class cuda_backend final : public backend {
             }
             if (d.stream) { cudaStreamDestroy(d.stream); d.stream = nullptr; }
             if (d.ar_stream) { cudaStreamDestroy(d.ar_stream); d.ar_stream = nullptr; }
+            if (d.exp_stream) { cudaStreamDestroy(d.exp_stream); d.exp_stream = nullptr; }
+            if (d.ev_exp_fork) { cudaEventDestroy(d.ev_exp_fork); d.ev_exp_fork = nullptr; }
+            if (d.ev_exp_join) { cudaEventDestroy(d.ev_exp_join); d.ev_exp_join = nullptr; }
             if (d.ev_ar_start) { cudaEventDestroy(d.ev_ar_start); d.ev_ar_start = nullptr; }
             if (d.ev_ar_rt_start) { cudaEventDestroy(d.ev_ar_rt_start); d.ev_ar_rt_start = nullptr; }
             if (d.ev_ar_ffn_start) { cudaEventDestroy(d.ev_ar_ffn_start); d.ev_ar_ffn_start = nullptr; }
@@ -27527,6 +27537,16 @@ class cuda_backend final : public backend {
     // norm's launch (tpmx_routed_norm) - the second card no longer waits at the all-reduce for the helper and the first
     // card.  The same sum in another order: the last bits differ
     bool tpmx_late_part_ = false;
+    // MAYA_NC_TP_EXP_OVERLAP=1 (with MAYA_NC_TP_MIXED=1): each lead card's own routed experts of a trunk MoE block go
+    // out on the card's exp_stream right after the router (tpmx_experts_early), beside the mixer, its all-reduce and
+    // the FFN read; the card's stream waits for them before the shared expert (tpmx_experts).  tpx_early_: the cards
+    // whose experts of the block in flight went out early (bit di)
+    bool     tpx_ovl_ = false;
+    uint32_t tpx_early_ = 0;
+    uint64_t tpx_blocks_ = 0, tpx_plain_ = 0;   // (blocks that went early / MoE blocks that did not: timed, not EXL3)
+    // MAYA_NC_LAUNCH_FIRST=1 (with MAYA_NC_PROMPT_SUBBATCH): between two sub-batches of a block the host waits for
+    // the first card's request (the ids it counts) instead of draining the first card's stream
+    bool     lm_launch_first_ = false;
     // MAYA_NC_PROMPT_SUBBATCH=S (2..16; with MAYA_NC_TP_MIXED=1): a prompt step of several batches runs up to S of them
     // layer-major (run_prompt_layer_major_tp).  lm_streams_[s][di]: sub-batch s's rows' streams on card di - [0] is
     // the workspace's own, the others are allocated at load only when the knob is on.  0: off.  A sub-batch needs its
@@ -28357,6 +28377,44 @@ class cuda_backend final : public backend {
                              "uploads the helper's tables on its stream and checks the launches once a block\n");
 #endif
     }
+    // MAYA_NC_TP_EXP_OVERLAP=1: one more stream and two events on every lead card, made here once (no launch makes or
+    // frees any).  MAYA_NC_LAUNCH_FIRST=1: a switch only
+    void init_exp_overlap() {
+        if (env_flag("MAYA_NC_LAUNCH_FIRST") == 1) {
+            if (!tp_mixed_ || !mixed_helper_ || helper_di_ < 0) {
+                std::fprintf(stderr, "maya-nemochonk: MAYA_NC_LAUNCH_FIRST=1 ignored: no tensor-parallel leads + helper "
+                                     "layout\n");
+            } else {
+                lm_launch_first_ = true;
+                std::fprintf(stderr, "maya-nemochonk: MAYA_NC_LAUNCH_FIRST: between a layer-major step's sub-batches "
+                                     "(MAYA_NC_PROMPT_SUBBATCH) the host waits for the first card's request, not for "
+                                     "its whole stream\n");
+            }
+        }
+        if (env_flag("MAYA_NC_TP_EXP_OVERLAP") != 1) { return; }
+#if defined(MAYA_USE_SYCL)
+        std::fprintf(stderr, "maya-nemochonk: MAYA_NC_TP_EXP_OVERLAP=1 ignored: not on SYCL\n");
+#else
+        if (!tp_mixed_ || !mixed_helper_ || helper_di_ < 0 || tp_n_ < 1 || tp_n_ > 32) {
+            std::fprintf(stderr, "maya-nemochonk: MAYA_NC_TP_EXP_OVERLAP=1 ignored: no tensor-parallel leads + helper "
+                                 "layout\n");
+            return;
+        }
+        for (int di = 0; di < tp_n_; ++di) {
+            DevCtx & d = devs_[(size_t) di];
+            cudaSetDevice(d.runtime);
+            NCCK(cudaStreamCreateWithFlags(&d.exp_stream, cudaStreamNonBlocking));
+            NCCK(cudaEventCreateWithFlags(&d.ev_exp_fork, cudaEventDisableTiming));
+            NCCK(cudaEventCreateWithFlags(&d.ev_exp_join, cudaEventDisableTiming));
+        }
+        cudaSetDevice(devs_[0].runtime);
+        tpx_ovl_ = true;
+        std::fprintf(stderr, "maya-nemochonk: MAYA_NC_TP_EXP_OVERLAP: a trunk MoE block's lead-card experts run on a "
+                             "stream of their own beside the mixer and its all-reduce%s\n",
+                     exl3_experts_ ? "" : " (only EXL3 experts take it: this model's run as before)");
+#endif
+    }
+
     // The pinned copy of a helper table (MAYA_NC_DECODE_NOSYNC): slot 2 i / 2 i + 1 for block i's up / down table
     // (i = n_layer_: the drafter block), 2 n_layer_ + 2 / + 3 for the second pass's delta tables
     const uint8_t ** ns_tbl(size_t slot) const { return ns_tbl_h_ + slot * (size_t) n_exp_; }
@@ -34212,6 +34270,7 @@ class cuda_backend final : public backend {
                 l.last_T_recorded = T;
                 l.has_ids_pending = true;
                 l.last_req_bf16   = false;
+                l.last_req_slot   = -1;
                 cudaSetDevice(helper.runtime);
                 enqueue_helper_moe_flag_ops(l, T, helper.stream);
                 mixed_graph_dirty_helper_ = true;
@@ -34264,6 +34323,7 @@ class cuda_backend final : public backend {
         l.last_T_recorded = T;
         l.has_ids_pending = true;
         l.last_req_bf16   = req_bf16;
+        l.last_req_slot   = slot;
         NCCK(cudaEventRecord(lead.ev_req[slot], st));
 
         // 3. Enqueue Helper's offloaded routed experts on helper.stream
@@ -34433,6 +34493,7 @@ class cuda_backend final : public backend {
         l.last_T_recorded = T;
         l.has_ids_pending = true;
         l.last_req_bf16   = false;
+        l.last_req_slot   = -1;
 
         cudaSetDevice(helper.runtime);
         Workspace & hw = helper.ws;
@@ -34470,6 +34531,16 @@ class cuda_backend final : public backend {
 #endif
     }
 
+    // Whether finish_helper_moe runs the lead's own experts (step 2): not when the helper runs every pick of a round of
+    // at most 8 rows from its direct view
+    bool finish_runs_lead(const LayerGpu & l, int T, bool use_flag_sync) const {
+        const bool mtp_split = use_flag_sync && layer_can_mtp_split(l, T);
+        const bool helper_all_decode = (!mtp_split && T <= 8 && mixed_decode_helper_all_ &&
+                                        l.helper_up_direct != nullptr && l.helper_dn_direct != nullptr &&
+                                        (l.n_lead_exp + l.n_helper_exp) == n_exp_);
+        return l.has_lead_experts && !helper_all_decode;
+    }
+
     // tp_partial (tensor-parallel leads + helper, tpmx_experts): l is the block's primary on the first card.  The
     // shared expert is sliced across the cards and already launched, and the routed sum is not complete here - the
     // other cards hold their partials - so this ends with w.routed = the first card's partial + the helper's sum,
@@ -34478,7 +34549,7 @@ class cuda_backend final : public backend {
     // joins after the pair all-reduce, on every card (tpmx_routed_norm)
     void finish_helper_moe(LayerGpu & l, Workspace & w, int T, int slot, cudaStream_t st,
                            bool combine_add = true, bool use_flag_sync = false, bool tp_partial = false,
-                           bool tp_late = false) {
+                           bool tp_late = false, bool lead_early = false) {
         DevCtx & lead   = devs_[(size_t) l.di];
         DevCtx & helper = devs_[(size_t) helper_di_];
         HelperExchSlot & ex = exch_[(size_t) l.exch_idx];
@@ -34490,12 +34561,11 @@ class cuda_backend final : public backend {
         }
 
         // 2. Run Lead's hot routed experts on Lead (still overlapping Helper; skipped on small-T when Helper runs all k)
+        //    (lead_early, MAYA_NC_TP_EXP_OVERLAP: tpmx_experts_early launched them, the same call on the card's
+        //     exp_stream, and the caller's stream waits for them)
         const bool mtp_split = use_flag_sync && layer_can_mtp_split(l, T);
-        const bool helper_all_decode = (!mtp_split && T <= 8 && mixed_decode_helper_all_ &&
-                                        l.helper_up_direct != nullptr && l.helper_dn_direct != nullptr &&
-                                        (l.n_lead_exp + l.n_helper_exp) == n_exp_);
-        const bool run_lead = l.has_lead_experts && !helper_all_decode;
-        if (run_lead) {
+        const bool run_lead = finish_runs_lead(l, T, use_flag_sync);
+        if (run_lead && !lead_early) {
             rs_lead_split_ = rs_on_;
             launch_moe_experts_core(l.ffn_up_exps, l.ffn_down_exps, l.up_table_d, l.dn_table_d,
                                     w, w.latent, w.router_ids, w.router_wts,
@@ -39307,10 +39377,16 @@ class cuda_backend final : public backend {
     // again first: the first card's host thread may wait for the NVMe reads of a split batch.
     // Returns true when the helper's sum is left out of the partials (MAYA_NC_MOE_LATE_PART): the caller's routed norm
     // after the all-reduce adds it on every card (tpmx_routed_norm)
+    // (MAYA_NC_TP_EXP_OVERLAP: a card whose experts went out early, tpx_early_, waits for them before its shared
+    //  expert - whose up / down pair keeps its middle rows in w.buf_a, where the experts' down slots were - and they
+    //  are not launched again)
     bool tpmx_experts(std::vector<LayerGpu> & lv, int T, int slot) {
+        const uint32_t early = tpx_early_;
+        tpx_early_ = 0;
         for (int di = tp_n_ - 1; di >= 0; --di) {
             DevCtx & d = devs_[(size_t) di];
             cudaSetDevice(d.runtime);
+            if ((early >> di) & 1u) { NCCK(cudaStreamWaitEvent(d.stream, d.ev_exp_join, 0)); }
             run_moe_shexp_slice_tp_dev(di, lv[(size_t) di], d.ws, 0, T, d.stream);
         }
         tpmx_rs_sync(RS_SHEXP);
@@ -39319,7 +39395,9 @@ class cuda_backend final : public backend {
             LayerGpu & l = lv[(size_t) di];
             Workspace & w = d.ws;
             cudaSetDevice(d.runtime);
-            if (l.has_lead_experts) {
+            if ((early >> di) & 1u) {
+                // (launched by tpmx_experts_early)
+            } else if (l.has_lead_experts) {
                 launch_moe_experts_core(l.ffn_up_exps, l.ffn_down_exps, l.up_table_d, l.dn_table_d,
                                         w, w.latent, w.router_ids, w.router_wts, w.routed, T, d.stream,
                                         (int) l.n_lead_tbl);
@@ -39332,9 +39410,54 @@ class cuda_backend final : public backend {
         cudaSetDevice(d0.runtime);
         const bool late = tpmx_late_part_ && T <= 8;
         finish_helper_moe(lv[0], d0.ws, T, slot, d0.stream, /*combine_add=*/false, /*use_flag_sync=*/false,
-                          /*tp_partial=*/true, late);
+                          /*tp_partial=*/true, late, /*lead_early=*/(early & 1u) != 0);
         tpmx_rs_sync(RS_LEAD_EXP);   // (what the other cards' experts took beyond the first card's and the helper's)
         return late;
+    }
+
+    // MAYA_NC_TP_EXP_OVERLAP=1, step 1b, right after tpmx_route: each card's own routed experts of a trunk block - the
+    // launch tpmx_experts / finish_helper_moe would make later, with the same arguments - on the card's exp_stream,
+    // forked from the card's stream behind the router and the latent (which read only w.shortcut, the pre-mixer
+    // residual: Flash's shortcut MoE).  So they run beside the mixer, its all-reduce and the FFN read; tpmx_experts
+    // joins them before the shared expert.  Between the fork and the join the card's stream touches none of what they
+    // use (w.latent, router_ids / router_wts read; moe_* group lists, exp_up, buf_a, routed written): the mixers, the
+    // all-reduce kernels and the wide reads have buffers of their own.  Only EXL3 experts: the other kernels' paths
+    // prepare w.x16 (and its host-side record), which the mixers' GEMMs use too.  Not in a timed round (its phases
+    // sync the card's stream only).  A card without experts of its own, and the first card when the helper runs every
+    // pick, launch nothing here (tpmx_experts / finish_helper_moe do their memsets as before).  The sums are the same
+    // kernels on the same inputs into the same buffers, joined before the next reader: bit-identical
+    void tpmx_experts_early(std::vector<LayerGpu> & lv, int T) {
+        tpx_early_ = 0;
+        if (!tpx_ovl_) { return; }
+        if (rs_on_ || !exl3_layer(lv[0])) {
+            ++tpx_plain_;
+            return;
+        }
+        for (int di = tp_n_ - 1; di >= 0; --di) {
+            DevCtx & d = devs_[(size_t) di];
+            LayerGpu & l = lv[(size_t) di];
+            Workspace & w = d.ws;
+            const bool run = (di == 0) ? finish_runs_lead(l, T, /*use_flag_sync=*/false) : l.has_lead_experts;
+            if (!run) { continue; }
+            cudaSetDevice(d.runtime);
+            NCCK(cudaEventRecord(d.ev_exp_fork, d.stream));
+            NCCK(cudaStreamWaitEvent(d.exp_stream, d.ev_exp_fork, 0));
+            if (di == 0) {   // (finish_helper_moe's step 2 with use_flag_sync off: no MTP split)
+                launch_moe_experts_core(l.ffn_up_exps, l.ffn_down_exps, l.up_table_d, l.dn_table_d,
+                                        w, w.latent, w.router_ids, w.router_wts, w.routed, T, d.exp_stream,
+                                        (int) (l.n_lead_tbl > 0 ? l.n_lead_tbl : l.n_lead_exp),
+                                        nullptr, nullptr, nullptr, /*skip_reduce=*/false);
+            } else {         // (tpmx_experts' launch)
+                launch_moe_experts_core(l.ffn_up_exps, l.ffn_down_exps, l.up_table_d, l.dn_table_d,
+                                        w, w.latent, w.router_ids, w.router_wts, w.routed, T, d.exp_stream,
+                                        (int) l.n_lead_tbl);
+            }
+            NCCK(cudaEventRecord(d.ev_exp_join, d.exp_stream));
+            NCCK(cudaGetLastError());
+            tpx_early_ |= 1u << di;
+        }
+        ++tpx_blocks_;
+        cudaSetDevice(devs_[0].runtime);   // (the first card is current after tpmx_route, as here)
     }
 
     // The routed norm of a MoE block on card di after the pair all-reduce.  late_slot >= 0 (MAYA_NC_MOE_LATE_PART):
@@ -40286,7 +40409,10 @@ class cuda_backend final : public backend {
                     NCCK(cudaGetLastError());
                 }
                 if (rs_tp) { tpmx_rs_sync(RS_READ); }
-                if (tpmx_moe) { tpmx_slot = tpmx_route(layers_tp_[il], T); }
+                if (tpmx_moe) {
+                    tpmx_slot = tpmx_route(layers_tp_[il], T);
+                    tpmx_experts_early(layers_tp_[il], T);   // (MAYA_NC_TP_EXP_OVERLAP)
+                }
             }
             for (int di = 0; di < tp_n_; ++di) {
                 DevCtx & d = devs_[(size_t) di];
@@ -41065,11 +41191,22 @@ class cuda_backend final : public backend {
                                                     /*use_sel=*/pos0 + 1 > (int64_t) topk_, /*use_d_pos0=*/false,
                                                     false, false, ablate_capture_mode::writes,
                                                     il, il + 1u, /*do_head=*/false, sync_off);
-                // (the next sub-batch's request goes to this block's exchange slot: these ids are counted first)
+                // (the next sub-batch's request goes to this block's exchange slot: these ids are counted first.
+                //  MAYA_NC_LAUNCH_FIRST=1: the host waits for the request alone - the ids are in the slot's host
+                //  memory once its event is - and queues the next sub-batch while the card computes the rest of the
+                //  block; the slot's next writer, the next sub-batch's request, is queued after the tally and runs
+                //  behind this block on the card's stream as before)
                 LayerGpu & pl = prim_layer(il);
                 if (mixed_helper_ && s + 1 < ns && pl.has_ids_pending) {
-                    cudaSetDevice(devs_[0].runtime);
-                    NCCK(cudaStreamSynchronize(devs_[0].stream));
+                    DevCtx & dl = devs_[(size_t) (pl.di >= 0 && pl.di < (int) devs_.size() ? pl.di : 0)];
+                    cudaSetDevice(dl.runtime);
+                    if (lm_launch_first_ && pl.last_req_slot >= 0 && pl.last_req_slot < 2 &&
+                        dl.ev_req[pl.last_req_slot] != nullptr) {
+                        NCCK(cudaEventSynchronize(dl.ev_req[pl.last_req_slot]));
+                    } else {
+                        cudaSetDevice(devs_[0].runtime);
+                        NCCK(cudaStreamSynchronize(devs_[0].stream));
+                    }
                     tally_layer_ids(pl);
                 }
                 off += Ts[s];
