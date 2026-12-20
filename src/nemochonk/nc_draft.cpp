@@ -625,6 +625,18 @@ constexpr double  kPolStale                              = 256.0;
 constexpr double  kPolTryOdds                            = 0.50;
 constexpr double  kPolLkMargin                           = 0.05;
 constexpr int     kPolProbes                             = 3;
+constexpr double  kPolDrift                              = 1.5;
+
+// MAYA_NC_DPOL_DRIFT=R: a measured cost is stale once the measured costs have fallen R-fold since its sample
+// (default 1.5; 0: off, sizes go stale only after kPolStale rounds).
+double pol_drift_log() {
+    static const double v = [] {
+        const char * e = std::getenv("MAYA_NC_DPOL_DRIFT");
+        const double r = (e != nullptr && *e != '\0') ? std::atof(e) : kPolDrift;
+        return r > 1.0 ? std::log(r) : std::numeric_limits<double>::infinity();
+    }();
+    return v;
+}
 
 double pol_unit(double c) {
     return c > 0.0 ? std::min(c, 1.0) : 0.0;
@@ -671,6 +683,7 @@ void draft_policy::set_context(int64_t pos) {
                     cost_[b][t]   = cost_[src][t];
                     cost_n_[b][t] = 1.0;
                     last_[b][t]   = rounds_;
+                    lvl_at_[b][t] = lvl_at_[src][t];
                 }
             }
             break;
@@ -705,7 +718,25 @@ bool draft_policy::stale(int rows) const {
         return false;
     }
     rows = std::clamp(rows, 1, kMaxT);
-    return cost_n_[band_][rows] > 0.0 && rounds_ - last_[band_][rows] > kPolStale;
+    return cost_n_[band_][rows] > 0.0 &&
+           (rounds_ - last_[band_][rows] > kPolStale || drifted(lvl_at_[band_][rows]));
+}
+
+bool draft_policy::dstale(int steps) const {
+    if (repeatable_ || steps <= 0 || steps >= kMaxT) {
+        return false;
+    }
+    return dcost_n_[steps] > 0.0 && (rounds_ - dlast_[steps] > kPolStale || drifted(dlvl_at_[steps]));
+}
+
+bool draft_policy::drifted(double at) const {
+    return at - lvl_ > pol_drift_log();
+}
+
+void draft_policy::move_level(double from, double to) {
+    if (from > 0.0 && to > 0.0 && std::isfinite(from) && std::isfinite(to)) {
+        lvl_ += std::log(to / from);
+    }
 }
 
 bool draft_policy::unsure(int rows) const {
@@ -756,7 +787,7 @@ double draft_policy::draft_step_ms() const {
     // Prefer slope between measured multi-step MTP runs (separates step-0 catchup from marginal draft step).
     int lo = 0, hi = 0;
     for (int k = 1; k < kMaxT; ++k) {
-        if (dcost_n_[k] >= 2.0) {
+        if (dcost_n_[k] >= 2.0 && !dstale(k)) {
             if (lo == 0) {
                 lo = k;
             }
@@ -783,20 +814,24 @@ double draft_policy::mtp_draft_ms(int k) const {
     if (repeatable_) {
         return (double) k * draft_step_ms();
     }
-    if (dcost_n_[k] > 0.0) {
+    if (dcost_n_[k] > 0.0 && !dstale(k)) {
         return dcost_[k];
     }
+    // A stale count (measured cold, or long ago) is read from the nearest fresh one; with none, as it stands.
     const double step = draft_step_ms();
     int          near = 0;
     for (int d = 1; d < kMaxT; ++d) {
-        if (k - d >= 1 && dcost_n_[k - d] > 0.0) {
+        if (k - d >= 1 && dcost_n_[k - d] > 0.0 && !dstale(k - d)) {
             near = k - d;
             break;
         }
-        if (k + d < kMaxT && dcost_n_[k + d] > 0.0) {
+        if (k + d < kMaxT && dcost_n_[k + d] > 0.0 && !dstale(k + d)) {
             near = k + d;
             break;
         }
+    }
+    if (near == 0 && dcost_n_[k] > 0.0) {
+        return dcost_[k];
     }
     if (near > 0) {
         return std::max(0.0, dcost_[near] + (double) (k - near) * step);
@@ -905,7 +940,7 @@ int draft_policy::plan_mtp_ask(int hard_max, int n_min) const {
         }
         if (v > best_v) {
             best_v = v;
-        } else if (unsure(k + 1) && qi >= kPolTryOdds) {
+        } else if ((unsure(k + 1) || dstale(k)) && qi >= kPolTryOdds) {
             max_k = std::max(max_k, k);
         }
     }
@@ -972,15 +1007,21 @@ void draft_policy::observe_verify(int rows, double verify_ms) {
     const double cap = sample_cap(rows);
     const double w   = verify_ms > cap ? kPolOutlierW : 1.0;
     const double ms  = std::min(verify_ms, cap);
+    const double old = c;
     if (stale(rows)) {
         c  = ms;
         cn = (double) kPolProbes;
+    } else if (cn > 0.0 && ms * kPolOutlier < c) {
+        c  = ms;  // the estimate was cold (SSD reads): a round at half of it replaces it, as a first sample
+        cn = 1.0;
     } else {
         const double a = w * std::max(kPolCostAlpha, 1.0 / (cn + w));
         c              = cn > 0.0 ? (1.0 - a) * c + a * ms : ms;
         cn += w;
     }
-    last_[band_][rows] = rounds_;
+    move_level(old, c);
+    last_[band_][rows]   = rounds_;
+    lvl_at_[band_][rows] = lvl_;
 }
 
 void draft_policy::observe_draft_steps(int steps, double draft_ms) {
@@ -992,9 +1033,21 @@ void draft_policy::observe_draft_steps(int steps, double draft_ms) {
     const double cap = dcn > 0.0 ? kPolOutlier * dc : std::numeric_limits<double>::infinity();
     const double w   = draft_ms > cap ? kPolOutlierW : 1.0;
     const double ms  = std::min(draft_ms, cap);
-    const double a   = w * std::max(kPolDraftAlpha, 1.0 / (dcn + w));
-    dc               = dcn > 0.0 ? (1.0 - a) * dc + a * ms : ms;
-    dcn += w;
+    const double old = dc;
+    if (dstale(steps)) {  // as observe_verify: a stale count, or a cold one, is replaced
+        dc  = ms;
+        dcn = (double) kPolProbes;
+    } else if (dcn > 0.0 && ms * kPolOutlier < dc) {
+        dc  = ms;
+        dcn = 1.0;
+    } else {
+        const double a = w * std::max(kPolDraftAlpha, 1.0 / (dcn + w));
+        dc             = dcn > 0.0 ? (1.0 - a) * dc + a * ms : ms;
+        dcn += w;
+    }
+    move_level(old, dc);
+    dlast_[steps]   = rounds_;
+    dlvl_at_[steps] = lvl_;
 
     const double per  = ms / (double) steps;
     const double scap = dstep_n_ > 0.0 ? kPolOutlier * dstep_ : std::numeric_limits<double>::infinity();

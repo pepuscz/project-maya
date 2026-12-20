@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <string>
 #include <vector>
@@ -420,6 +421,121 @@ void test_default_mode_unchanged() {
           "default mode should track measured draft_ms");
 }
 
+void set_env(const char * k, const char * v) {
+#if defined(_WIN32)
+    _putenv_s(k, v ? v : "");
+#else
+    if (v) {
+        setenv(k, v, 1);
+    } else {
+        unsetenv(k);
+    }
+#endif
+}
+
+// Closed-loop replay of the decode loop's use of the policy (spec_decoder: plan_mtp_ask -> n_cur_ momentum ->
+// trim_mtp -> observe_mtp) after a cold first request (a 32-token decode over cold SSD reads), then three warm
+// 256-token requests. Seen with Mistral 5 Flash on 2x RX 7900 XTX + 8060S: drafts held ~90 % on every engine load,
+// yet some loads drafted 1 a round through every warm request (42 vs 50 tok/s). Here the warm machine is best at
+// 4-5 drafts (~60 tok/s; one draft a round: 42); before the fix 16 of these 32 runs failed (mean 49 tok/s, min 43).
+struct sim_result {
+    double drafts_per_round = 0.0;  // in the last warm request
+    double tok_per_ms       = 0.0;  // warm requests
+};
+
+// Cold rounds pay a read per expert they touch: each verified row and each MTP step adds `row_read` / `step_read` ms
+// (scaled from `cold_start` to `cold_end` across the first request), so a cold round costs more the more it drafts.
+sim_result run_cold_then_warm(uint32_t seed, double cold_start, double cold_end, int warm_requests,
+                              double row_read = 40.0, double step_read = 15.0, double noise = 0.0) {
+    // warm verify cost by rows (1..8) and draft cost by MTP steps (1..7), ms
+    const double warm_row[9]  = { 0.0, 40.0, 42.0, 45.0, 48.0, 51.0, 54.5, 58.0, 62.0 };
+    auto         warm_draft   = [](int k) { return k > 0 ? 5.5 * (double) k - 2.0 : 0.0; };
+    const double cond_keep[7] = { 0.93, 0.92, 0.90, 0.88, 0.86, 0.84, 0.82 };
+    const int    hard_max     = 7;
+    uint32_t     rng          = seed * 2654435761u + 12345u;
+    auto         uni          = [&rng]() {
+        rng = rng * 1664525u + 1013904223u;
+        return (double) (rng >> 8) / (double) (1u << 24);
+    };
+    nc::draft_policy pol;
+    pol.set_context(2048);
+    sim_result res;
+    double     warm_tok = 0.0, warm_ms = 0.0;
+    for (int req = 0; req <= warm_requests; ++req) {
+        const bool cold   = req == 0;
+        const int  budget = cold ? 32 : 256;
+        int        n_cur  = 2;
+        int        made = 0, rounds = 0, drafts = 0;
+        while (made < budget) {
+            const double g = cold ? cold_start + (cold_end - cold_start) * (double) made / (double) budget : 0.0;
+            const double jit_v = 1.0 + noise * (2.0 * uni() - 1.0);
+            const double jit_d = 1.0 + noise * (2.0 * uni() - 1.0);
+            const int    k_cap = pol.plan_mtp_ask(hard_max, 0);
+            const int    n_max = k_cap > 0 ? std::min(k_cap, n_cur) : 0;
+            if (n_max == 0) {
+                const double v = (warm_row[1] + g * row_read) * jit_v;
+                pol.observe_verify(1, v);
+                made += 1;
+                rounds += 1;
+                if (!cold) {
+                    warm_tok += 1.0;
+                    warm_ms += v;
+                }
+                continue;
+            }
+            float sp[7];
+            for (int i = 0; i < 7; ++i) {
+                sp[i] = 0.90f;
+            }
+            const int k    = std::max(0, pol.trim_mtp(sp, n_max, 0));
+            int       kept = 0;
+            while (kept < k && uni() < cond_keep[kept]) {
+                ++kept;
+            }
+            const double d = (warm_draft(n_max) + g * step_read * (double) n_max) * jit_d;
+            const double v = (warm_row[k + 1] + g * row_read * (double) (k + 1)) * jit_v;
+            pol.observe_mtp(sp, k, kept, n_max, n_max, d, v);
+            n_cur = kept == k ? std::min(15, std::max(2, k + 2)) : std::max(1, kept + 1);
+            made += kept + 1;
+            rounds += 1;
+            drafts += k;
+            if (!cold) {
+                warm_tok += (double) (kept + 1);
+                warm_ms += d + v;
+            }
+        }
+        res.drafts_per_round = (double) drafts / (double) rounds;
+    }
+    res.tok_per_ms = warm_tok / warm_ms;
+    return res;
+}
+
+void test_cold_first_request_does_not_pin_depth() {
+    const char * old = std::getenv("MAYA_NC_MTP_MIN_K");
+    const std::string saved = old ? old : "";
+    // k = 1 every round on the warm machine: (1 + 0.93) tokens / (draft 3.5 + verify 42) ms
+    const double one_draft = (1.0 + 0.93) / (3.5 + 42.0);
+    for (const char * min_k : { "", "1" }) {
+        set_env("MAYA_NC_MTP_MIN_K", min_k);
+        for (uint32_t seed = 1; seed <= 8; ++seed) {
+            for (const double cs : { 1.0, 2.0 }) {
+                const sim_result r = run_cold_then_warm(seed, cs, 0.6, 3);
+                std::printf("cold-first replay min_k=%s seed=%u cold=%.1f: %.2f drafts/round, %.1f tok/s warm\n",
+                            min_k, seed, cs, r.drafts_per_round, 1000.0 * r.tok_per_ms);
+                check(r.drafts_per_round >= 1.8, "after a cold first request the policy must draft >= 2 a round when they hold ~90 %");
+                check(r.tok_per_ms > 1.10 * one_draft, "warm requests must beat one draft a round by > 10 %");
+            }
+        }
+    }
+    // a warm machine with +-30 % jitter on every round and no cold start: still deep drafting
+    for (uint32_t seed = 1; seed <= 4; ++seed) {
+        const sim_result r = run_cold_then_warm(seed, 0.0, 0.0, 3, 40.0, 15.0, 0.30);
+        std::printf("noisy warm replay seed=%u: %.2f drafts/round, %.1f tok/s\n", seed, r.drafts_per_round, 1000.0 * r.tok_per_ms);
+        check(r.drafts_per_round >= 1.8 && r.tok_per_ms > 1.10 * one_draft, "a noisy warm machine must keep drafting deep");
+    }
+    set_env("MAYA_NC_MTP_MIN_K", old ? saved.c_str() : nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -427,6 +543,7 @@ int main() {
     test_repeatable_still_responds_to_acceptance();
     test_default_mode_unchanged();
     test_sampled_mtp_confidence_boundaries();
+    test_cold_first_request_does_not_pin_depth();
 
     if (g_fail > 0) {
         std::fprintf(stderr, "nc_test_draft_policy: %d failure(s)\n", g_fail);
