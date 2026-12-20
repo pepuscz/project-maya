@@ -293,6 +293,9 @@ class draft_policy {
     static int bucket(int match);
     double     cost_ms(int t) const;
     bool       stale(int rows) const;
+    bool       dstale(int steps) const;
+    bool       drifted(double at) const;
+    void       move_level(double from, double to);
     bool       unsure(int rows) const;
     double     sample_cap(int rows) const;
 
@@ -304,12 +307,20 @@ class draft_policy {
     double cost_[kBands][kMaxT + 1]   = {};
     double cost_n_[kBands][kMaxT + 1] = {};
     double last_[kBands][kMaxT + 1]   = {};
+    double lvl_at_[kBands][kMaxT + 1] = {};  // lvl_ when the size was last measured
 
     // MTP draft_ms(steps) EMA per step count 1..kMaxT-1, plus aggregate per-step fallback.
     double dcost_[kMaxT]   = {};
     double dcost_n_[kMaxT] = {};
     double dstep_          = 0.0;
     double dstep_n_        = 0.0;
+    double dlast_[kMaxT]   = {};  // round of the last draft_ms(steps) sample
+    double dlvl_at_[kMaxT] = {};  // lvl_ at that sample
+
+    // The machine's cost level: the sum of log(new / old) of every measured cost's updates (verify and draft). A size
+    // measured before the level fell by kPolDrift (a cold first request: SSD reads, then warm) is stale: re-probed when
+    // its drafts are likely to hold, and its next sample replaces the cold estimate.
+    double lvl_ = 0.0;
 
     // Empirical MTP tokens/round and total ms/round (draft + verify).
     double mtp_tok_ema_ = 0.0;
