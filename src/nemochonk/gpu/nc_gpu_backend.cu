@@ -23490,8 +23490,9 @@ class cuda_backend final : public backend {
             promote_enabled_ = !repeatable_ && !use_vram_stage_ && !mixed_helper_ && any_hybrid &&
                                (cpu_moe_ ? (promote_env == 1) : (promote_env != 0));
             if (mixed_helper_) { init_mixed_flags(); }
-            if (tp_mixed_) { init_tp_flags(); }   // (MAYA_NC_TP_FLAG_SYNC)
         }
+        // MAYA_NC_TP_FLAG_SYNC: after the tensor-parallel load (the exchange slots exist then; init_helper_exchange)
+        if (tp_ && tp_mixed_) { init_tp_flags(); }
         weights_bytes_ = uploaded_vram;
         ram_bytes_ += ram_bytes_pinned;
 
