@@ -67,11 +67,26 @@ if(Python3_Interpreter_FOUND AND NOT MSVC AND NOT MAYA_ENABLE_CUDA AND NOT MAYA_
     target_compile_options(nc_test_exl3_dense_host PRIVATE -ffp-contract=off)
     set_target_properties(nc_test_exl3_dense_host PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
     add_test(NAME nc_test_exl3_dense_host COMMAND $<TARGET_FILE:nc_test_exl3_dense_host>)
+    # the expert kernels the same way, at the half-integer K too (1.5 / 2.5 / 3.5)
+    if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/test_exl3_expert_host.cpp")
+      add_executable(nc_test_exl3_expert_host "${CMAKE_CURRENT_LIST_DIR}/test_exl3_expert_host.cpp" "${_nc_host_cu}")
+      target_include_directories(nc_test_exl3_expert_host PRIVATE "${CMAKE_CURRENT_LIST_DIR}/cuda_host"
+                                 "${CMAKE_CURRENT_LIST_DIR}/../../src/nemochonk/gpu")
+      target_link_libraries(nc_test_exl3_expert_host PRIVATE nc_core)
+      target_compile_options(nc_test_exl3_expert_host PRIVATE -ffp-contract=off)
+      set_target_properties(nc_test_exl3_expert_host PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
+                            CXX_EXTENSIONS OFF)
+      add_test(NAME nc_test_exl3_expert_host COMMAND $<TARGET_FILE:nc_test_exl3_expert_host>)
+    endif()
   endif()
 endif()
 
 if(TARGET nc_mtp_exl3)
   add_test(NAME nc_test_mtp_exl3_self COMMAND $<TARGET_FILE:nc_mtp_exl3> --selftest "${CMAKE_CURRENT_BINARY_DIR}")
+endif()
+
+if(TARGET nc_tf_mtp_pack)
+  add_test(NAME nc_test_tf_mtp_pack_self COMMAND $<TARGET_FILE:nc_tf_mtp_pack> --selftest "${CMAKE_CURRENT_BINARY_DIR}")
 endif()
 
 if(Python3_Interpreter_FOUND)
@@ -89,6 +104,12 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME nc_test_mtp_exl3_engine
              COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/test_mtp_exl3.py"
                      --tool "$<TARGET_FILE:nc_mtp_exl3>" --mtp-test "$<TARGET_FILE:nc_test_mtp>"
+             WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/../..")
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/test_tf_mtp_pack.py" AND TARGET nc_tf_mtp_pack AND TARGET nc_test_mtp)
+    add_test(NAME nc_test_tf_mtp_pack_engine
+             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/test_tf_mtp_pack.py"
+                     --tool "$<TARGET_FILE:nc_tf_mtp_pack>" --mtp-test "$<TARGET_FILE:nc_test_mtp>"
              WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/../..")
   endif()
   if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/test_ablate_engine.py")
