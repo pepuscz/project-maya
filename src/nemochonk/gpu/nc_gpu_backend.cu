@@ -19871,6 +19871,10 @@ class cuda_backend final : public backend {
                         if (mand_overflow && (gpu0_fixed + sum_other_ws + total_mand_est > sum_budgets + saved_v)) {
                             idx_host = true;
                         }
+                        // MAYA_NC_KV_IDX_HOST=1: the indexer's keys of the whole context in pinned RAM too (at 1M they
+                        // are 2.6 GiB of VRAM, on every tensor-parallel card) - opt-in, the sparse blocks then read them
+                        // through the streaming path
+                        if (env_flag("MAYA_NC_KV_IDX_HOST") == 1) { idx_host = true; }
                         apply_kv_stream_plan(R, idx_host, "explicit");
                     }
                 } else if (kv_stream_req < 0 && !all_integrated) {
