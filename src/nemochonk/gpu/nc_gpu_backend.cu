@@ -19989,6 +19989,11 @@ class cuda_backend final : public backend {
                             break;
                         }
                     }
+                } else {
+                    // (354h: at the 64 rows it started with, a 2K prompt was 36 batches, each paying the NVMe tier's
+                    // misses and 92 all-reduces: 117 tok/s against the pipeline layout's 334.) The largest batch the
+                    // frontend sends; the experts take what the workspace leaves
+                    mixed_bm = target_cap;
                 }
                 if (mixed_bm > kBatchMax) {
                     const uint64_t extra_ws = (uint64_t) (mixed_bm - kBatchMax) * per_tok_b + idx_pre_res_b;
