@@ -40645,15 +40645,28 @@ class cuda_backend final : public backend {
         static const bool no_hip_wmma_mqa = (env_flag("MAYA_NC_NO_HIP_WMMA_MQA") == 1);
         const int64_t ring_lo_batch = (kv_res > 0 && pos0 + (int64_t) T > kv_res)
                                           ? (pos0 + (int64_t) T - kv_res) : 0;
+        // (MAYA_NC_HIP_WMMA_MQA_Q8=1: q8_0 KV on the same kernels - see run_sparse_attn_core)
+        static const bool wmma_mqa_q8_b = (env_flag("MAYA_NC_HIP_WMMA_MQA_Q8") == 1);
+#if defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
+        const bool mq_ok = (mode == 1) || (mode == 2 && wmma_mqa_q8_b && !no_hip_wmma_mqa && w.has_wmma && H_ == 16);
+#else
+        const bool mq_ok = (mode == 1);   // (the f16-only fallback kernel below)
+#endif
         auto launch_hip_mqa_f16 = [&](const float * q_ptr, float * o_ptr, int64_t p0_in, int B_in,
                                       const int32_t * sel_ptr, int tk) {
 #if defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
             if (!no_hip_wmma_mqa && w.has_wmma && H_ == 16) {
                 static const bool no_mqa_q2 = (env_flag("MAYA_NC_NO_HIP_MQA_Q2") == 1);
-                if (!no_mqa_q2 && sel_ptr == nullptr && B_in >= 32 &&
+                if (!no_mqa_q2 && mode == 1 && sel_ptr == nullptr && B_in >= 32 &&
                     (!kv_stream_on_ || pos0 + (int64_t) T <= kv_res_)) {
                     attn_mqa_256_wmma_f16_q2_kernel<<<dim3(1u, (unsigned) grid_for(B_in, 2), 1u), 128, 0, st>>>(
                         q_ptr, kv.k, kv.v, o_ptr, p0_in, B_in, attn_scale_);
+                    return;
+                }
+                if (mode == 2) {
+                    attn_mqa_256_wmma_f16_kernel<2><<<dim3(1u, (unsigned) B_in, 1u), 128, 0, st>>>(
+                        q_ptr, kv.k, kv.v, o_ptr, p0_in, attn_scale_, sel_ptr, tk,
+                        k_ram_w, v_ram_w, kv_res, ring_lo_batch);
                     return;
                 }
                 attn_mqa_256_wmma_f16_kernel<1><<<dim3(1u, (unsigned) B_in, 1u), 128, 0, st>>>(
@@ -40667,7 +40680,7 @@ class cuda_backend final : public backend {
                 k_ram_w, v_ram_w, kv_res, ring_lo_batch);
         };
         if (!use_d_pos0 && T > 8 && pos0 + (int64_t) T <= (int64_t) topk_ && D_ <= 256 && Vd_ <= 256) {
-            if (mode == 1 && D_ == 256 && Vd_ == 256 && H_ <= 16) {
+            if (mq_ok && D_ == 256 && Vd_ == 256 && H_ <= 16) {
                 launch_hip_mqa_f16(w.qkv, w.attn_out, pos0, T, nullptr, 0);
             } else {
                 attn_causal_batch_kernel<<<dim3((unsigned) H_, (unsigned) T, 1), 256, 0, st>>>(
@@ -40723,7 +40736,7 @@ class cuda_backend final : public backend {
                             w.scores_idx, p0, w.idx_score_stride, (int) topk_, w.sel);
                         NCCK(cudaGetLastError());
                     }
-                    if (mode == 1 && D_ == 256 && Vd_ == 256 && H_ <= 16) {
+                    if (mq_ok && D_ == 256 && Vd_ == 256 && H_ <= 16) {
                         launch_hip_mqa_f16(w.qkv + (size_t) t0 * qdim, w.attn_out + (size_t) t0 * adim,
                                            p0, B, w.sel, (int) topk_);
                     } else {
@@ -40733,7 +40746,7 @@ class cuda_backend final : public backend {
                             k_ram_w, v_ram_w, kv_res, ring_lo_batch);
                     }
                 } else {
-                    if (mode == 1 && D_ == 256 && Vd_ == 256 && H_ <= 16) {
+                    if (mq_ok && D_ == 256 && Vd_ == 256 && H_ <= 16) {
                         launch_hip_mqa_f16(w.qkv + (size_t) t0 * qdim, w.attn_out + (size_t) t0 * adim,
                                            p0, B, nullptr, 0);
                     } else {
