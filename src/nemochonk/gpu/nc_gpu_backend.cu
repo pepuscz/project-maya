@@ -11900,6 +11900,57 @@ __global__ void moe_down_slot_mxfp4_grouped_wmma_kernel(const uint8_t * __restri
 static constexpr int kMqaSplits = 16;
 static constexpr int kTopkMaxP  = 128;
 
+// MAYA_NC_SEL_STATS=1 (measurement only): of a decode step's selected positions below the K/V ring (read from
+// RAM over the link), how many the layer's step before also selected - what a VRAM cache of recently selected
+// rows would save. ctr: [0] rows below the ring, [1] of them also selected before, [2] samples, [3] rows selected
+__global__ void nc_sel_reuse_kernel(const int32_t * __restrict__ sel, int n, const int32_t * __restrict__ prev,
+                                    int n_prev, int64_t ring_lo, unsigned long long * __restrict__ ctr) {
+    __shared__ int32_t      sp[4096];
+    __shared__ unsigned int c_below, c_hit;
+    const int tid = (int) threadIdx.x;
+    if (n_prev > 4096) { return; }
+    if (tid == 0) { c_below = 0u; c_hit = 0u; }
+    int m = 1;
+    while (m < n_prev) { m <<= 1; }
+    for (int i = tid; i < m; i += (int) blockDim.x) { sp[i] = (i < n_prev) ? prev[i] : 0x7fffffff; }
+    __syncthreads();
+    for (int k = 2; k <= m; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = tid; i < m; i += (int) blockDim.x) {
+                const int ixj = i ^ j;
+                if (ixj > i) {
+                    const bool    up = ((i & k) == 0);
+                    const int32_t a  = sp[i], b = sp[ixj];
+                    if ((a > b) == up) { sp[i] = b; sp[ixj] = a; }
+                }
+            }
+            __syncthreads();
+        }
+    }
+    unsigned int lb = 0u, lh = 0u;
+    for (int i = tid; i < n; i += (int) blockDim.x) {
+        const int32_t p = sel[i];
+        if (p < 0 || (int64_t) p >= ring_lo) { continue; }
+        ++lb;
+        int lo = 0, hi = n_prev - 1;
+        while (lo <= hi) {
+            const int     mid = (lo + hi) >> 1;
+            const int32_t v   = sp[mid];
+            if (v == p) { ++lh; break; }
+            if (v < p) { lo = mid + 1; } else { hi = mid - 1; }
+        }
+    }
+    atomicAdd(&c_below, lb);
+    atomicAdd(&c_hit, lh);
+    __syncthreads();
+    if (tid == 0) {
+        atomicAdd(&ctr[0], (unsigned long long) c_below);
+        atomicAdd(&ctr[1], (unsigned long long) c_hit);
+        atomicAdd(&ctr[2], 1ull);
+        atomicAdd(&ctr[3], (unsigned long long) n);
+    }
+}
+
 // Loads lane's 4 values of the Id == 128 indexer key row at row_p (row bytes 256 F16 / 512 F32 / 136 Q8_0).
 __device__ __forceinline__ void nc_load_idx_k_128_lane4_row(
         const uint8_t * __restrict__ row_p, int m, int lane,
@@ -28815,6 +28866,11 @@ class cuda_backend final : public backend {
             // MAYA_NC_KV_HOST_SHARE: the host rows are h_src's (the first card's state of the layer) - one copy in
             // RAM for the cards, which compute the same single K/V head and write the same bytes
             KvSt * h_src = nullptr;
+            // MAYA_NC_SEL_STATS: the layer's sampled previous selection (device) and its decode step count
+            int32_t * sel_prev = nullptr;
+            int       sel_prev_n = 0;
+            bool      sel_prev_ok = false;
+            uint32_t  sel_calls = 0;
         };
         std::vector<GdpSt> gdp;
         std::vector<KvSt> kv;
@@ -30238,9 +30294,49 @@ class cuda_backend final : public backend {
             }
         }
     }
+    // MAYA_NC_SEL_STATS=1: every 16th decode step of a layer, its selection against the step before (sampled so the
+    // timing stays the run's); counters a card, printed with the tier stats
+    std::vector<unsigned long long *> sel_ctr_d_;
+    void sel_stats_step(SeqGpu::KvSt & kv, const int32_t * sel_row, int n_valid, int64_t ring_lo, cudaStream_t st) {
+        if (ring_lo <= 0 || n_valid <= 0 || topk_ > 4096) { return; }
+        const size_t di = (size_t) kv.di;
+        if (!kv.sel_prev) { NCCK(cudaMalloc(&kv.sel_prev, (size_t) topk_ * sizeof(int32_t))); }
+        if (di >= sel_ctr_d_.size()) { sel_ctr_d_.resize(di + 1, nullptr); }
+        if (!sel_ctr_d_[di]) {
+            NCCK(cudaMalloc(&sel_ctr_d_[di], 4 * sizeof(unsigned long long)));
+            NCCK(cudaMemset(sel_ctr_d_[di], 0, 4 * sizeof(unsigned long long)));
+        }
+        const uint32_t c = kv.sel_calls++;
+        if ((c & 15u) == 0u && kv.sel_prev_ok) {
+            nc_sel_reuse_kernel<<<1, 256, 0, st>>>(sel_row, n_valid, kv.sel_prev, kv.sel_prev_n, ring_lo,
+                                                   sel_ctr_d_[di]);
+            NCCK(cudaGetLastError());
+            kv.sel_prev_ok = false;
+        }
+        if ((c & 15u) == 15u) {
+            NCCK(cudaMemcpyAsync(kv.sel_prev, sel_row, (size_t) n_valid * sizeof(int32_t), cudaMemcpyDeviceToDevice,
+                                 st));
+            kv.sel_prev_n  = n_valid;
+            kv.sel_prev_ok = true;
+        }
+    }
+    void sel_stats_print() {
+        for (size_t di = 0; di < sel_ctr_d_.size(); ++di) {
+            if (!sel_ctr_d_[di]) { continue; }
+            unsigned long long h[4] = {0, 0, 0, 0};
+            NCCK(cudaSetDevice(devs_[di].runtime));
+            NCCK(cudaDeviceSynchronize());
+            NCCK(cudaMemcpy(h, sel_ctr_d_[di], sizeof(h), cudaMemcpyDeviceToHost));
+            std::fprintf(stderr, "maya-nemochonk: sel stats: card %zu: %llu samples, selected %.0f a step, below the "
+                         "K/V ring %.0f a step, of them selected the step before %.1f %%\n", di, h[2],
+                         h[2] ? (double) h[3] / (double) h[2] : 0.0, h[2] ? (double) h[0] / (double) h[2] : 0.0,
+                         h[0] ? 100.0 * (double) h[1] / (double) h[0] : 0.0);
+        }
+    }
     // MAYA_NC_TIER_STATS=1: where the window's routed ids were, and its NVMe reads - printed at a request boundary
     // (a sequence reset) and at shutdown, so a run whose requests reuse their prefix still reports
     void ts_print_window() {
+        sel_stats_print();
         const uint64_t ids = ts_ids_[0] + ts_ids_[1] + ts_ids_[2] + ts_ids_[3];
         if (ids > 0) {
             const double idn = (double) ids;
@@ -41293,6 +41389,12 @@ class cuda_backend final : public backend {
                     }
                     launch_indexer_topk(w, w.scores_idx, sc_stride, (int) (pos0 + t0 + 1), t0, tb,
                                         (int) topk_, w.sel, d_p, st, topk_p, fuse_p0);
+                    static const bool sel_stats = (env_flag("MAYA_NC_SEL_STATS") == 1);
+                    if (sel_stats && !use_d_pos0 && T <= kVerifyWindow && kv_stream_on_ && kv_res > 0) {
+                        sel_stats_step(kv, w.sel + (size_t) (tb - 1) * (size_t) topk_,
+                                       (int) std::min<int64_t>((int64_t) topk_, pos0 + t0 + tb),
+                                       pos0 + (int64_t) T - kv_res, st);
+                    }
                 } else {
                     for (int tt = 0; tt < tb; ++tt) {
                         const int     t          = t0 + tt;
