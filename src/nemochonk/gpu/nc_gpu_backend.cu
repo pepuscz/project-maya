@@ -17820,6 +17820,46 @@ __global__ void tp_ar_rs_kernel(TpArBuf ar, int mi, const uint32_t * __restrict_
     }
 }
 
+// The all-reduce of a layout with one member (MAYA_NC_TP_MIXED=1 with one lead card): the sum is the card's own
+// part, in F32 - only tp_ar_rs_kernel's fused epilogue is left.  MODE 1: the wide write, MODE 3: the residual add
+// (MODE 0 / 2 leave x1 / x2 as they are: nothing is launched for them)
+template <int MODE>
+__global__ void tp_ar_one_kernel(const float * __restrict__ x1, int n1_f4, float * __restrict__ dst,
+                                 const float * __restrict__ ret, const float * __restrict__ wfac, int n_embd4,
+                                 int n_streams) {
+    __shared__ float s_ret[16];
+    __shared__ float s_wfac[16];
+    const int tid = (int) threadIdx.x;
+    if (MODE == 1 && tid < n_streams && tid < 16) {
+        s_ret[tid]  = ret[tid];
+        s_wfac[tid] = wfac[tid];
+    }
+    __syncthreads();
+    const float4 * x4 = reinterpret_cast<const float4 *>(x1);
+    float4 *       d4 = reinterpret_cast<float4 *>(dst);
+    for (int q = (int) blockIdx.x * (int) blockDim.x + tid; q < n1_f4; q += (int) gridDim.x * (int) blockDim.x) {
+        const float4 v = x4[q];
+        if (MODE == 3) {
+            float4 cur = d4[q];
+            cur.x += v.x; cur.y += v.y; cur.z += v.z; cur.w += v.w;
+            d4[q] = cur;
+        } else if (MODE == 1) {
+            const int t  = q / n_embd4;
+            const int i4 = q - t * n_embd4;
+            float4 *  st = d4 + (size_t) t * (size_t) n_streams * (size_t) n_embd4;
+            for (int ss = 0; ss < n_streams; ++ss) {
+                const size_t at = (size_t) ss * (size_t) n_embd4 + (size_t) i4;
+                float4 cur = st[at];
+                cur.x = cur.x * s_ret[ss] + v.x * s_wfac[ss];
+                cur.y = cur.y * s_ret[ss] + v.y * s_wfac[ss];
+                cur.z = cur.z * s_ret[ss] + v.z * s_wfac[ss];
+                cur.w = cur.w * s_ret[ss] + v.w * s_wfac[ss];
+                st[at] = cur;
+            }
+        }
+    }
+}
+
 #if !defined(MAYA_USE_SYCL)
 // Distributed push-only full-mesh P2P AllReduce (100% bit-exact to tp_ar_rs_kernel):
 // - Zero remote PCIe reads and zero PCIe barrier polling: every GPU pushes via PCIe posted writes directly into
@@ -21440,8 +21480,8 @@ class cuda_backend final : public backend {
         mixed_model_costs    tpmx_mc;
         mixed_plan_options   tpmx_opt;
         tp_mixed_plan_result tpmx_plan;
-        if (tp_mixed_ && devs_.size() < 3) {
-            throw error("cuda backend: MAYA_NC_TP_MIXED=1 needs two or more lead cards and a helper GPU");
+        if (tp_mixed_ && devs_.size() < 2) {   // (one lead card + the helper works too: its all-reduces are local)
+            throw error("cuda backend: MAYA_NC_TP_MIXED=1 needs one or more lead cards and a helper GPU");
         }
         if (devs_.size() > 1 && opt.rhelper_name.empty()) {
             std::vector<mixed_device_desc> md_devs(devs_.size());
@@ -21528,8 +21568,8 @@ class cuda_backend final : public backend {
                 // the experts take what the workspace leaves)
                 std::string why;
                 if (mopt.policy == helper_policy::off || mopt.explicit_layer_split ||
-                    !pick_mixed_roles(md_devs, mopt, mx_leads, mx_helper, why) || mx_leads.size() < 2) {
-                    throw error("cuda backend: MAYA_NC_TP_MIXED=1 needs two or more lead cards and a helper GPU"
+                    !pick_mixed_roles(md_devs, mopt, mx_leads, mx_helper, why) || mx_leads.empty()) {
+                    throw error("cuda backend: MAYA_NC_TP_MIXED=1 needs one or more lead cards and a helper GPU"
                                 " (no MAYA_NC_HELPER=off, no explicit layer split)" +
                                 (why.empty() ? std::string() : ": " + why));
                 }
@@ -21695,7 +21735,10 @@ class cuda_backend final : public backend {
                                      : (v_exl3 ? 128
                                                : ((hp.n_vocab >= 32 * (uint32_t) N_dev && (hp.n_vocab % 32) == 0)
                                                       ? 32 : 1));
-        const bool tp_dims_ok = ((!mixed_helper_ || tp_mixed_) && tp_homog && N_dev > 1 && N_dev <= kMaxTpDevs &&
+        // (MAYA_NC_TP_MIXED: one lead card is a layout of one member - every slice the whole width, every
+        //  all-reduce the card's own sum; the plain tensor-parallel layout keeps two or more)
+        const bool tp_dims_ok = ((!mixed_helper_ || tp_mixed_) && tp_homog && N_dev >= (tp_mixed_ ? 1 : 2) &&
+                                 N_dev <= kMaxTpDevs &&
                                  opt.rhelper_name.empty() && opt.layer_counts.empty() &&
                                  (!force_offload || tp_mixed_) &&
                                  g_align > 0 && (G_ % g_align) == 0 && (G_ / g_align) >= N_dev &&
@@ -30154,8 +30197,10 @@ class cuda_backend final : public backend {
 #if !defined(MAYA_USE_SYCL)
         if (env_flag("MAYA_NC_TP_FLAG_SYNC") != 1) { return; }
         const char * why = nullptr;
-        if (!tp_mixed_ || !mixed_helper_ || helper_di_ < 0 || exch_.empty() || tp_n_ < 2 || tp_n_ > kMaxTpDevs) {
+        if (!tp_mixed_ || !mixed_helper_ || helper_di_ < 0 || exch_.empty() || tp_n_ < 1 || tp_n_ > kMaxTpDevs) {
             why = "no tensor-parallel leads + helper layout";
+        } else if (tp_n_ < 2) {
+            why = "one lead card (the flags are for two or more)";
         } else if (!mixed_lead_zerocopy_ || !mixed_zerocopy_) {
             why = "the exchange is not zero-copy (MAYA_NC_LEAD_ZEROCOPY / MAYA_NC_HELPER_ZEROCOPY)";
         }
@@ -42602,6 +42647,13 @@ class cuda_backend final : public backend {
                              float * dst, const float * ret, const float * wfac, int n_embd4, int n_streams,
                              cudaStream_t st) {
         const int n4 = (MODE == 2) ? (n1_f4 + n2_f4) : n1_f4;
+        if (tp_n_ == 1) {   // (MAYA_NC_TP_MIXED, one lead card: no exchange - the epilogue alone, tp_ar_one_kernel)
+            if (MODE == 1 || MODE == 3) {
+                tp_ar_one_kernel<MODE><<<std::min(1024, std::max(1, grid_for(n1_f4, 256))), 256, 0, st>>>(
+                    x1, n1_f4, dst, ret, wfac, n_embd4, n_streams);
+            }
+            return;
+        }
 #if !defined(MAYA_USE_SYCL)
         if (ar_buf_.p2p_push) {
             const int blks = (n4 <= 1024) ? 1 : ((n4 <= 4096) ? 4 : ar_blocks_for(n4));
@@ -43600,8 +43652,10 @@ class cuda_backend final : public backend {
                         }
                     }
                 }
-                tp_bcast_write_f4_kernel<<<1, 512, 0, d0.stream>>>(
-                    d0.ws.x, d_ar_out_, d_ar_fout_, d0.ws.d_seq, sync_off, te4);
+                if (tp_n_ > 1) {   // (one lead card: no card reads it)
+                    tp_bcast_write_f4_kernel<<<1, 512, 0, d0.stream>>>(
+                        d0.ws.x, d_ar_out_, d_ar_fout_, d0.ws.d_seq, sync_off, te4);
+                }
                 NCCK(cudaGetLastError());
             }
             for (int di = 1; di < tp_n_; ++di) {
@@ -44044,6 +44098,7 @@ class cuda_backend final : public backend {
     }
 
     bool want_tp_dma_ar(int T, bool use_d_pos0) const {
+        if (tp_n_ < 2) { return false; }   // (one lead card: nothing to exchange - launch_tp_ar_kernel's local path)
         if (!ar_f16_ || use_d_pos0 || ar_pool_ == nullptr) { return false; }
         if (!ar_p2p_) { return T >= 32; }
 #if !defined(MAYA_USE_SYCL)
@@ -44358,8 +44413,11 @@ class cuda_backend final : public backend {
                         }
                     }
                 }
-                tp_bcast_write_f4_kernel<<<1, 512, 0, d0.stream>>>(
-                    d0.ws.streams, d_ar_out_, d_ar_fout_, d0.ws.d_seq, sync_off, n_streams_f4);
+                if (tp_n_ > 1) {   // (one lead card: no card reads it - and d_ar_out_ may hold only 32 rows of
+                                   //  streams, while its prompt batches take this path past 32: want_tp_dma_ar)
+                    tp_bcast_write_f4_kernel<<<1, 512, 0, d0.stream>>>(
+                        d0.ws.streams, d_ar_out_, d_ar_fout_, d0.ws.d_seq, sync_off, n_streams_f4);
+                }
                 NCCK(cudaGetLastError());
             }
             for (int di = 1; di < tp_n_; ++di) {
