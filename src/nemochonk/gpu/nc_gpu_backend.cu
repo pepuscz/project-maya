@@ -10611,7 +10611,7 @@ __global__ __launch_bounds__(128, 2) void attn_mqa_256_wmma_f16_kernel(
             const int c = idx & 31;
             if (s < lim) {
                 const int64_t ki = use_sel ? (int64_t) sh_key[s] : (int64_t) (j0 + s);
-                const uint8_t * kr = kv_row_ptr(k_cache, k_ram, kv_res, ring_lo, ki, KM == 1 ? 512u : 272u);
+                const uint8_t * kr = kv_row_ptr(k_cache, k_ram, kv_res, ring_lo, ki, KM == 1 ? 512u : (KM == 2 ? 272u : 144u));
                 *reinterpret_cast<uint4 *>(sm_KV + s * 264 + c * 8) = nc_kv256_load8<KM>(kr, c);
             } else {
                 *reinterpret_cast<uint4 *>(sm_KV + s * 264 + c * 8) = make_uint4(0u, 0u, 0u, 0u);
@@ -10657,7 +10657,7 @@ __global__ __launch_bounds__(128, 2) void attn_mqa_256_wmma_f16_kernel(
             const int d0 = c << 3;
             if (s < lim) {
                 const int64_t ki = use_sel ? (int64_t) sh_key[s] : (int64_t) (j0 + s);
-                const uint8_t * vr = kv_row_ptr(v_cache, v_ram, kv_res, ring_lo, ki, KM == 1 ? 512u : 272u);
+                const uint8_t * vr = kv_row_ptr(v_cache, v_ram, kv_res, ring_lo, ki, KM == 1 ? 512u : (KM == 2 ? 272u : 144u));
                 const uint4 vv = nc_kv256_load8<KM>(vr, c);
                 _Float16 vh[8];
                 __builtin_memcpy(vh, &vv, 16);
@@ -13134,6 +13134,16 @@ __device__ __forceinline__ void nc_load_kv_256_lane8(const uint8_t * row_ptr, in
         const float4 b = p4[lane * 2 + 1];
         out[0] = a.x; out[1] = a.y; out[2] = a.z; out[3] = a.w;
         out[4] = b.x; out[5] = b.y; out[6] = b.z; out[7] = b.w;
+    } else if (m == 3) {
+        // q4 (MAYA_NC_KV_Q4): the lane's 8 elements are 4 bytes of 18-byte block lane / 4
+        const uint8_t * b4 = row_ptr + (size_t) (lane >> 2) * 18u;
+        const float     d  = nc_load_f16(b4);
+        const uint8_t * y  = b4 + 2 + (lane & 3) * 4;
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            out[2 * e]     = d * (float) ((int) (y[e] & 15u) - 8);
+            out[2 * e + 1] = d * (float) ((int) (y[e] >> 4) - 8);
+        }
     } else {
         const int b = lane >> 2;
         const int off = (lane & 3) * 8;
@@ -20431,6 +20441,13 @@ class cuda_backend final : public backend {
             kv_mode_ = opt.kv == "f32" ? 0 : opt.kv == "f16" ? 1 : opt.kv == "q8" ? 2 : -1;
             if (kv_mode_ < 0) { throw error("cuda backend: --kv needs auto, f16, q8 or f32"); }
             kv_str_ = kv_mode_ == 0 ? "f32" : kv_mode_ == 1 ? "f16" : "q8";
+        }
+        // MAYA_NC_KV_Q4=1 (opt-in, quality-gated): K and V in 4 bits from the first row (144 of 512 bytes a 256-wide
+        // row: VRAM ring, host rows and the rows a step reads over the link), whatever --kv says
+        if (env_flag("MAYA_NC_KV_Q4") == 1) {
+            kv_auto_ = false;
+            kv_mode_ = 3;
+            kv_str_  = "q4";
         }
         kv_switch_ = 524288;
         if (const char * ev = std::getenv("MAYA_NC_KV_AUTO_THRESHOLD"); ev && *ev) {
@@ -41463,9 +41480,15 @@ class cuda_backend final : public backend {
                 // rows dequantized to f16 as they load (else the split-K kernel: about half the prompt speed)
                 static const bool wmma_mqa_q8 = (env_flag("MAYA_NC_HIP_WMMA_MQA_Q8") == 1);
                 if (!no_hip_wmma_mqa && w.has_wmma && !use_d_pos0 && T > kVerifyWindow &&
-                    (mode == 1 || (mode == 2 && wmma_mqa_q8)) && H_loc >= 1 && H_loc <= 16 && tb >= 4) {
+                    (mode == 1 || (mode == 2 && wmma_mqa_q8) || mode == 3) && H_loc >= 1 && H_loc <= 16 && tb >= 4) {
                     const int64_t ring_lo = kv_stream_on_ ? std::max<int64_t>(0, pos0 + (int64_t) T - kv_res) : 0;
-                    if (mode == 1) {
+                    if (mode == 3) {
+                        attn_mqa_256_wmma_f16_kernel<3><<<dim3(1u, (unsigned) tb, 1u), 128, 0, st>>>(
+                            w.qkv + (size_t) t0 * (size_t) qdim_loc, kv.k, kv.v,
+                            w.attn_out + (size_t) t0 * (size_t) adim_loc,
+                            pos0 + (int64_t) t0, attn_scale_, sel_d, (int) topk_,
+                            k_ram, v_ram, kv_res, ring_lo, H_loc);
+                    } else if (mode == 1) {
                         attn_mqa_256_wmma_f16_kernel<1><<<dim3(1u, (unsigned) tb, 1u), 128, 0, st>>>(
                             w.qkv + (size_t) t0 * (size_t) qdim_loc, kv.k, kv.v,
                             w.attn_out + (size_t) t0 * (size_t) adim_loc,
@@ -41616,7 +41639,8 @@ class cuda_backend final : public backend {
         // (MAYA_NC_HIP_WMMA_MQA_Q8=1: q8_0 KV on the same kernels - see run_sparse_attn_core)
         static const bool wmma_mqa_q8_b = (env_flag("MAYA_NC_HIP_WMMA_MQA_Q8") == 1);
 #if defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
-        const bool mq_ok = (mode == 1) || (mode == 2 && wmma_mqa_q8_b && !no_hip_wmma_mqa && w.has_wmma && H_ == 16);
+        const bool mq_ok = (mode == 1) || (mode == 2 && wmma_mqa_q8_b && !no_hip_wmma_mqa && w.has_wmma && H_ == 16) ||
+                           (mode == 3 && !no_hip_wmma_mqa && w.has_wmma && H_ == 16);
 #else
         const bool mq_ok = (mode == 1);   // (the f16-only fallback kernel below)
 #endif
@@ -41629,6 +41653,12 @@ class cuda_backend final : public backend {
                     (!kv_stream_on_ || pos0 + (int64_t) T <= kv_res_)) {
                     attn_mqa_256_wmma_f16_q2_kernel<<<dim3(1u, (unsigned) grid_for(B_in, 2), 1u), 128, 0, st>>>(
                         q_ptr, kv.k, kv.v, o_ptr, p0_in, B_in, attn_scale_);
+                    return;
+                }
+                if (mode == 3) {
+                    attn_mqa_256_wmma_f16_kernel<3><<<dim3(1u, (unsigned) B_in, 1u), 128, 0, st>>>(
+                        q_ptr, kv.k, kv.v, o_ptr, p0_in, attn_scale_, sel_ptr, tk,
+                        k_ram_w, v_ram_w, kv_res, ring_lo_batch);
                     return;
                 }
                 if (mode == 2) {
