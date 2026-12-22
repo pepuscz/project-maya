@@ -13155,6 +13155,38 @@ __device__ __forceinline__ void nc_load_kv_256_lane8(const uint8_t * row_ptr, in
     }
 }
 
+// MAYA_NC_MQA_STAGE=1 (opt-in): a decode step's selected K/V rows copied once into VRAM (row j of position t at
+// t * topk + j) before mqa_splitk_256_kernel, which reads every row once per tile of 4 heads. Rows below the K/V ring
+// (--kv-resident) live in host memory and cross the link at each of those reads; the copy reads them once. The bytes
+// are the same, so the step's result is too.
+__global__ void mqa_stage_rows_kernel(const uint8_t * __restrict__ k_cache, const uint8_t * __restrict__ v_cache,
+                                      const int32_t * __restrict__ sel, uint8_t * __restrict__ stage_k,
+                                      uint8_t * __restrict__ stage_v, int topk, int mode, int n_vis_base, int t_base,
+                                      const int64_t * __restrict__ d_pos0, const uint8_t * __restrict__ k_ram,
+                                      const uint8_t * __restrict__ v_ram, int64_t kv_res, int T_batch) {
+    const int t    = (int) blockIdx.y;
+    const int lane = (int) (threadIdx.x & 31u);
+    const int j    = (int) blockIdx.x * 4 + (int) (threadIdx.x >> 5);
+    const int64_t pos0_v = d_pos0 ? *d_pos0 : ((int64_t) n_vis_base - (int64_t) t_base - 1);
+    const int n_vis = (int) (pos0_v + (int64_t) t_base + (int64_t) t + 1);
+    const int n_sel = (n_vis < topk) ? n_vis : topk;
+    if (j >= n_sel) { return; }
+    const int     m        = kv_effective_mode(mode, 256);
+    const size_t  rb       = kv_row_bytes_dev(m, 256);
+    const int64_t n_stored = pos0_v + (int64_t) T_batch;
+    const int64_t ring_lo  = (kv_res > 0 && n_stored > kv_res) ? (n_stored - kv_res) : 0;
+    const int64_t key      = sel ? (int64_t) sel[(size_t) t * (size_t) topk + (size_t) j] : (int64_t) j;
+    const uint32_t * ks = reinterpret_cast<const uint32_t *>(kv_row_ptr(k_cache, k_ram, kv_res, ring_lo, key, rb));
+    const uint32_t * vs = reinterpret_cast<const uint32_t *>(kv_row_ptr(v_cache, v_ram, kv_res, ring_lo, key, rb));
+    uint32_t * kd = reinterpret_cast<uint32_t *>(stage_k + ((size_t) t * (size_t) topk + (size_t) j) * rb);
+    uint32_t * vd = reinterpret_cast<uint32_t *>(stage_v + ((size_t) t * (size_t) topk + (size_t) j) * rb);
+    const int nw = (int) (rb >> 2);
+    for (int i = lane; i < nw; i += 32) {
+        kd[i] = ks[i];
+        vd[i] = vs[i];
+    }
+}
+
 // Fused Split-K (or single-pass NOSPLIT for prefill tb >= 16) MQA FlashDecoding kernel for D == 256, Vd == 256.
 // Grid: dim3(NOSPLIT ? 1 : kMqaSplits, T, (H + 3) / 4), Block: 128 threads (4 warps).
 // Shares each coalesced 16B K/V load across up to 4 query heads with online softmax in registers.
@@ -13166,7 +13198,7 @@ __global__ void mqa_splitk_256_kernel(const float * __restrict__ q, const uint8_
                                       const int64_t * __restrict__ d_pos0 = nullptr,
                                       const uint8_t * __restrict__ k_ram = nullptr,
                                       const uint8_t * __restrict__ v_ram = nullptr,
-                                      int64_t kv_res = 0, int T_batch = 1) {
+                                      int64_t kv_res = 0, int T_batch = 1, int staged = 0) {
     __shared__ float sh_buf[4 * 256];
     __shared__ float sh_m[4];
     __shared__ float sh_l[4];
@@ -13216,11 +13248,15 @@ __global__ void mqa_splitk_256_kernel(const float * __restrict__ q, const uint8_
     const int64_t n_stored = pos0_v + (int64_t) T_batch;
     const int64_t ring_lo  = (kv_res > 0 && n_stored > kv_res) ? (n_stored - kv_res) : 0;
     const int32_t * sel_t = sel ? (sel + (size_t) t * (size_t) topk) : nullptr;
+    // (MAYA_NC_MQA_STAGE: k_cache / v_cache are mqa_stage_rows_kernel's copy, row j of position t at t * topk + j)
+    const uint8_t * kc = staged ? k_cache + (size_t) t * (size_t) topk * rb : k_cache;
+    const uint8_t * vc = staged ? v_cache + (size_t) t * (size_t) topk * rb : v_cache;
+    const int64_t   kr = staged ? 0 : kv_res;
 
     for (int j = j_beg + warp; j < j_end; j += 4) {
-        const int64_t key = sel_t ? (int64_t) sel_t[j] : (int64_t) j;
+        const int64_t key = staged ? (int64_t) j : (sel_t ? (int64_t) sel_t[j] : (int64_t) j);
         float kv[8];
-        nc_load_kv_256_lane8(kv_row_ptr(k_cache, k_ram, kv_res, ring_lo, key, rb), m, lane, kv);
+        nc_load_kv_256_lane8(kv_row_ptr(kc, k_ram, kr, ring_lo, key, rb), m, lane, kv);
 
         float sc[4];
         #pragma unroll
@@ -13236,7 +13272,7 @@ __global__ void mqa_splitk_256_kernel(const float * __restrict__ q, const uint8_
         }
 
         float vv[8];
-        nc_load_kv_256_lane8(kv_row_ptr(v_cache, v_ram, kv_res, ring_lo, key, rb), m, lane, vv);
+        nc_load_kv_256_lane8(kv_row_ptr(vc, v_ram, kr, ring_lo, key, rb), m, lane, vv);
 
         #pragma unroll
         for (int h = 0; h < 4; ++h) {
@@ -19914,6 +19950,7 @@ struct Workspace {
     float * routed = nullptr, * routed_norm = nullptr, * latent = nullptr, * routed_out = nullptr;
     float * router_logits = nullptr, * scores_idx = nullptr, * scores_attn = nullptr, * logits = nullptr;
     float * mqa_part_o = nullptr, * mqa_part_ml = nullptr;
+    uint8_t * mqa_stage_k = nullptr, * mqa_stage_v = nullptr;   // (MAYA_NC_MQA_STAGE: kVerifyWindow x topk rows each)
     uint2 * ar_dma_d = nullptr;
     uint2 * ar_dma_d1 = nullptr;
     float * ar_dma_sc_d = nullptr;
@@ -25949,6 +25986,12 @@ class cuda_backend final : public backend {
             w.idx_topk_counts  = reinterpret_cast<uint32_t *>(w.take_i(topk_cap * (size_t) (2 * kTopkMaxP)));
             w.mqa_part_o       = w.take((size_t) w.mqa_batch_cap * (size_t) h_w * (size_t) kMqaSplits * (size_t) Vd_);
             w.mqa_part_ml      = w.take((size_t) w.mqa_batch_cap * (size_t) h_w * (size_t) kMqaSplits * 2u);
+            if (env_flag("MAYA_NC_MQA_STAGE") == 1 && kv_stream_on_) {
+                // rows of up to 512 bytes (f16 at 256 wide), K and V
+                const size_t st_f = (size_t) kVerifyWindow * (size_t) topk_ * 512u / sizeof(float);
+                w.mqa_stage_k = reinterpret_cast<uint8_t *>(w.take(st_f));
+                w.mqa_stage_v = reinterpret_cast<uint8_t *>(w.take(st_f));
+            }
             if (tp_m) {
                 w.ar_dma_d             = reinterpret_cast<uint2 *>(w.take(dma_f4 * 2u));
                 w.ar_dma_d1            = reinterpret_cast<uint2 *>(w.take(dma_f4_1 * 2u));
@@ -41514,10 +41557,20 @@ class cuda_backend final : public backend {
                     NCCK(cudaGetLastError());
                 } else {
                     const int h_tiles = (H_loc + 3) / 4;
+                    // MAYA_NC_MQA_STAGE=1: the selected rows copied once (rows below the ring cross the link once,
+                    // not once per head tile)
+                    const bool staged = w.mqa_stage_k != nullptr && kv_res > 0 && mode != 0 && tb <= kVerifyWindow && h_tiles > 1;
+                    if (staged) {
+                        mqa_stage_rows_kernel<<<dim3((unsigned) ((topk_ + 3) / 4), (unsigned) tb, 1u), 128, 0, st>>>(
+                            kv.k, kv.v, sel_d, w.mqa_stage_k, w.mqa_stage_v, (int) topk_, mode,
+                            (int) (pos0 + t0 + 1), t0, d_p, k_ram, v_ram, kv_res, T);
+                        NCCK(cudaGetLastError());
+                    }
                     mqa_splitk_256_kernel<false><<<dim3((unsigned) kMqaSplits, (unsigned) tb, (unsigned) h_tiles), 128, 0, st>>>(
-                        w.qkv + (size_t) t0 * (size_t) qdim_loc, kv.k, kv.v, sel_d, w.mqa_part_o, w.mqa_part_ml,
+                        w.qkv + (size_t) t0 * (size_t) qdim_loc, staged ? w.mqa_stage_k : kv.k,
+                        staged ? w.mqa_stage_v : kv.v, sel_d, w.mqa_part_o, w.mqa_part_ml,
                         H_loc, (int) topk_, attn_scale_, mode, (int) (pos0 + t0 + 1), t0, d_p,
-                        k_ram, v_ram, kv_res, T);
+                        k_ram, v_ram, kv_res, T, staged ? 1 : 0);
                     NCCK(cudaGetLastError());
                     mqa_merge_256_kernel<<<dim3((unsigned) H_loc, (unsigned) tb, 1u), 256, 0, st>>>(
                         w.mqa_part_o, w.mqa_part_ml, w.attn_out + (size_t) t0 * (size_t) adim_loc, H_loc);
