@@ -17821,12 +17821,13 @@ __global__ void tp_ar_rs_kernel(TpArBuf ar, int mi, const uint32_t * __restrict_
 }
 
 // The all-reduce of a layout with one member (MAYA_NC_TP_MIXED=1 with one lead card): the sum is the card's own
-// part, in F32 - only tp_ar_rs_kernel's fused epilogue is left.  MODE 1: the wide write, MODE 3: the residual add
-// (MODE 0 / 2 leave x1 / x2 as they are: nothing is launched for them)
+// part.  F16 (MAYA_NC_AR_F16, default on): rounded as tp_ar_rs_kernel's F16 exchange rounds a sum (saturated to the
+// F16 range, then F16) - one card's logits then carry the two cards' rounding; F32: the part as it is (MODE 0 / 2
+// launch nothing then).  MODE 0 / 2: in place, MODE 1: the wide write, MODE 3: the residual add
 template <int MODE>
-__global__ void tp_ar_one_kernel(const float * __restrict__ x1, int n1_f4, float * __restrict__ dst,
-                                 const float * __restrict__ ret, const float * __restrict__ wfac, int n_embd4,
-                                 int n_streams) {
+__global__ void tp_ar_one_kernel(float * __restrict__ x1, int n1_f4, float * __restrict__ x2, int n2_f4,
+                                 float * __restrict__ dst, const float * __restrict__ ret,
+                                 const float * __restrict__ wfac, int n_embd4, int n_streams, int f16) {
     __shared__ float s_ret[16];
     __shared__ float s_wfac[16];
     const int tid = (int) threadIdx.x;
@@ -17835,11 +17836,18 @@ __global__ void tp_ar_one_kernel(const float * __restrict__ x1, int n1_f4, float
         s_wfac[tid] = wfac[tid];
     }
     __syncthreads();
-    const float4 * x4 = reinterpret_cast<const float4 *>(x1);
-    float4 *       d4 = reinterpret_cast<float4 *>(dst);
-    for (int q = (int) blockIdx.x * (int) blockDim.x + tid; q < n1_f4; q += (int) gridDim.x * (int) blockDim.x) {
-        const float4 v = x4[q];
-        if (MODE == 3) {
+    float4 *  x1_4 = reinterpret_cast<float4 *>(x1);
+    float4 *  x2_4 = reinterpret_cast<float4 *>(x2);
+    float4 *  d4   = reinterpret_cast<float4 *>(dst);
+    const int n4   = (MODE == 2) ? (n1_f4 + n2_f4) : n1_f4;
+    for (int q = (int) blockIdx.x * (int) blockDim.x + tid; q < n4; q += (int) gridDim.x * (int) blockDim.x) {
+        float4 v = (MODE == 2 && q >= n1_f4) ? x2_4[q - n1_f4] : x1_4[q];
+        if (f16) { v = nc_from_h4(nc_to_h4(nc_sat4(v))); }
+        if (MODE == 0) {
+            x1_4[q] = v;
+        } else if (MODE == 2) {
+            if (q < n1_f4) { x1_4[q] = v; } else { x2_4[q - n1_f4] = v; }
+        } else if (MODE == 3) {
             float4 cur = d4[q];
             cur.x += v.x; cur.y += v.y; cur.z += v.z; cur.w += v.w;
             d4[q] = cur;
@@ -42647,10 +42655,10 @@ class cuda_backend final : public backend {
                              float * dst, const float * ret, const float * wfac, int n_embd4, int n_streams,
                              cudaStream_t st) {
         const int n4 = (MODE == 2) ? (n1_f4 + n2_f4) : n1_f4;
-        if (tp_n_ == 1) {   // (MAYA_NC_TP_MIXED, one lead card: no exchange - the epilogue alone, tp_ar_one_kernel)
-            if (MODE == 1 || MODE == 3) {
-                tp_ar_one_kernel<MODE><<<std::min(1024, std::max(1, grid_for(n1_f4, 256))), 256, 0, st>>>(
-                    x1, n1_f4, dst, ret, wfac, n_embd4, n_streams);
+        if (tp_n_ == 1) {   // (MAYA_NC_TP_MIXED, one lead card: no exchange - tp_ar_one_kernel, F16 as ar_f16_)
+            if (ar_f16_ || MODE == 1 || MODE == 3) {
+                tp_ar_one_kernel<MODE><<<std::min(1024, std::max(1, grid_for(n4, 256))), 256, 0, st>>>(
+                    x1, n1_f4, x2, n2_f4, dst, ret, wfac, n_embd4, n_streams, ar_f16_ ? 1 : 0);
             }
             return;
         }
