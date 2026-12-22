@@ -36418,6 +36418,13 @@ class cuda_backend final : public backend {
     void ssd_ahead_post(const LayerGpu & cur, int T) {
         if (ssd_pf_post(cur, T)) { return; }   // (MAYA_NC_SSD_PREFETCH: the next block is read into the ring instead)
         if (!ssd_ahead_on_) { return; }
+        // (a prompt batch with MAYA_NC_SSD_PREFETCH belongs to the prefetch, as documented: where it posts nothing for
+        //  the next block - no guess of its own, a block it does not take - the whole-set fallback below would advise
+        //  that block's every NVMe expert into the page cache beside the ring's own reads; a 2K prompt read 20 % slower)
+        if (ssd_pf_mode_ != 0 && T >= 9 && tp_mixed_ && ssd_overlap_) {
+            ssd_ahead_guess_.layer = UINT32_MAX;
+            return;
+        }
         const bool guess = ssd_ahead_guess_.layer != UINT32_MAX && ssd_ahead_guess_.layer == cur.layer_idx + 1 &&
                            ssd_ahead_guess_.T == T;
         if (guess) { ssd_ahead_guess_.layer = UINT32_MAX; }
@@ -36427,8 +36434,20 @@ class cuda_backend final : public backend {
         if (nx.ffn != ffn_kind::moe || !nx.has_ssd || (!guess && !whole)) { return; }
         if (ssd_ahead_mark_.empty()) { ssd_ahead_mark_.assign((size_t) (n_layer_ + 1) * (size_t) n_exp_, 0); }
         uint8_t * mk = ssd_ahead_mark_.data() + (size_t) nx.layer_idx * (size_t) n_exp_;
+        // MAYA_NC_SSD_AHEAD_DROP=1 (with MAYA_NC_SSD_KEEP_GIB): an advised expert never read since has its pages
+        // dropped unless it is in the keep set - a wrong guess would otherwise stay cached and push the keep set out,
+        // as the ring's own reads of other experts never do
+        static const bool drop_env = env_flag("MAYA_NC_SSD_AHEAD_DROP") == 1;
+        const bool drop_unused = drop_env && !ssd_keep_.empty();
         for (uint32_t e = 0; e < n_exp_; ++e) {
-            if (mk[e] != 0) { mk[e] = 0; ++ssd_ahead_unused_; }
+            if (mk[e] != 0) {
+                mk[e] = 0;
+                ++ssd_ahead_unused_;
+                if (drop_unused && ssd_keep_class(nx, (int32_t) e) == 0 && nx.exp_tier[(size_t) e] == 2) {
+                    if (nx.up_df != nullptr) { (void) nx.up_df->drop_cached(nx.up_file_off + (uint64_t) e * nx.up_stride, nx.up_stride); }
+                    if (nx.dn_df != nullptr) { (void) nx.dn_df->drop_cached(nx.dn_file_off + (uint64_t) e * nx.dn_stride, nx.dn_stride); }
+                }
+            }
         }
         std::vector<tiers::AheadReader::Range> rs;
         auto add = [&](int32_t eid) {
