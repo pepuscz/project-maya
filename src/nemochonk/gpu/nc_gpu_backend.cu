@@ -32444,7 +32444,7 @@ class cuda_backend final : public backend {
         std::fprintf(stderr, "nemochonk: idle settle after %.0f ms without a request (prompt heat %.0f a block, %d "
                              "exchanges a step)%s\n",
                      settle_idle_ms_, settle_prompt_, settle_batch_,
-                     tp_ ? "" : "; one lead: it replaces the swaps between decode steps");
+                     tp_mixed_ ? "" : "; one lead: it replaces the swaps between decode steps");
         return true;
     }
     // the device whose NVMe ring stages block records' NVMe-tier experts: the first card on the tensor-parallel
