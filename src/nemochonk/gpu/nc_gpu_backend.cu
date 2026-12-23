@@ -21605,24 +21605,12 @@ class cuda_backend final : public backend {
                     mixed_decode_helper_all_ = false;
                     rebalance_every_         = 0;
                     // MAYA_NC_SETTLE_IDLE_MS=N (opt-in): the placement follows the work while the server is idle
-                    if (const char * v = std::getenv("MAYA_NC_SETTLE_IDLE_MS"); v && std::atof(v) > 0.0) {
-                        if (repeatable_) {
-                            std::fprintf(stderr, "nemochonk: MAYA_NC_SETTLE_IDLE_MS ignored: --repeatable keeps the "
-                                                 "placement fixed\n");
-                        } else {
-                            settle_on_      = true;
-                            settle_idle_ms_ = std::atof(v);
-                            if (const char * p = std::getenv("MAYA_NC_SETTLE_PROMPT")) {
-                                settle_prompt_ = std::max(0.0, std::atof(p));
-                            }
-                            if (const char * bt = std::getenv("MAYA_NC_SETTLE_BATCH")) {
-                                settle_batch_ = std::max(1, std::atoi(bt));
-                            }
-                            std::fprintf(stderr, "nemochonk: idle settle after %.0f ms without a request "
-                                                 "(prompt heat %.0f a block, %d exchanges a step)\n",
-                                         settle_idle_ms_, settle_prompt_, settle_batch_);
-                        }
-                    }
+                    settle_read_env();
+                } else if (!tp_ && !mixed_decode_helper_all_) {
+                    // MAYA_NC_SETTLE_IDLE_MS=N on the one-lead layout (one card + the helper): the idle settle takes
+                    // the place of the swaps between decode steps (MAYA_NC_REBALANCE_EVERY, which moves card <-> pool
+                    // only and leaves the NVMe tier as the load made it), as on the tensor-parallel layout
+                    if (settle_read_env()) { rebalance_every_ = 0; }
                 }
                 init_profile_path();
                 load_expert_profile();
@@ -32224,8 +32212,39 @@ class cuda_backend final : public backend {
 
     double idle_quiet_ms() const override { return settle_on_ ? settle_idle_ms_ : 0.0; }
 
-    // a block's record whose experts can be settled: the primary of a MoE block with tiers
+    bool settle_read_env() {
+        const char * v = std::getenv("MAYA_NC_SETTLE_IDLE_MS");
+        if (!v || !(std::atof(v) > 0.0)) { return false; }
+        if (repeatable_) {
+            std::fprintf(stderr, "nemochonk: MAYA_NC_SETTLE_IDLE_MS ignored: --repeatable keeps the placement fixed\n");
+            return false;
+        }
+        settle_on_      = true;
+        settle_idle_ms_ = std::atof(v);
+        if (const char * p = std::getenv("MAYA_NC_SETTLE_PROMPT")) { settle_prompt_ = std::max(0.0, std::atof(p)); }
+        if (const char * bt = std::getenv("MAYA_NC_SETTLE_BATCH")) { settle_batch_ = std::max(1, std::atoi(bt)); }
+        std::fprintf(stderr, "nemochonk: idle settle after %.0f ms without a request (prompt heat %.0f a block, %d "
+                             "exchanges a step)%s\n",
+                     settle_idle_ms_, settle_prompt_, settle_batch_,
+                     tp_ ? "" : "; one lead: it replaces the swaps between decode steps");
+        return true;
+    }
+    // the device whose NVMe ring stages block records' NVMe-tier experts: the first card on the tensor-parallel
+    // layout, the lead's on the one-lead layout
+    DevCtx & settle_ring_dev(const LayerGpu & l) { return devs_[tp_ ? 0u : (size_t) l.di]; }
+
+    // a block's record whose experts can be settled: the primary of a MoE block with tiers (the one-lead layout: the
+    // block's own record - its card experts are the lead's, exp_lead unused)
     LayerGpu * settle_prim(uint32_t b) {
+        if (!tp_) {
+            if (b > n_layer_ || (b == n_layer_ && !mtp_) || (b < n_layer_ && b >= layers_.size())) { return nullptr; }
+            LayerGpu & l = b == n_layer_ ? mtp_layer_ : layers_[b];
+            if (l.ffn != ffn_kind::moe || !l.has_helper || l.exp_loc.size() != n_exp_ ||
+                l.exp_score.size() != n_exp_ || l.exp_tier.size() != n_exp_ || l.ssd_slot.size() != n_exp_) {
+                return nullptr;
+            }
+            return &l;
+        }
         if (b > n_layer_ || (b == n_layer_ && (!mtp_ || mtp_tp_.empty())) || (b < n_layer_ && b >= layers_tp_.size())) {
             return nullptr;
         }
@@ -32306,17 +32325,18 @@ class cuda_backend final : public backend {
         const std::vector<float> & H  = settle_heat_[b];
         const std::vector<float> & PH = settle_ph_[b];
         const bool direct  = l.helper_up_direct && l.helper_dn_direct;
-        const bool nvme_ok = l.has_ssd && devs_[0].ssd_ring_slots > 0;
+        const bool nvme_ok = l.has_ssd && settle_ring_dev(l).ssd_ring_slots > 0;
         constexpr float kMargin = 1.25f, kBonus = 1.0f;
+        const int n_card = tp_ ? tp_n_ : 1;   // (one lead: card 0 = the record's own device)
         // the card leg
         int hot = -1;
-        std::vector<int>    cold((size_t) tp_n_, -1);
-        std::vector<double> sum((size_t) tp_n_, 0.0);
+        std::vector<int>    cold((size_t) n_card, -1);
+        std::vector<double> sum((size_t) n_card, 0.0);
         for (uint32_t e = 0; e < n_exp_; ++e) {
             const uint8_t loc = l.exp_loc[e];
             if (loc == 0) {
-                const int di = l.exp_lead[e];
-                if (di < 0 || di >= tp_n_) { continue; }
+                const int di = tp_ ? (int) l.exp_lead[e] : 0;
+                if (di < 0 || di >= n_card) { continue; }
                 sum[(size_t) di] += H[e];
                 if (cold[(size_t) di] < 0 || H[e] < H[(size_t) cold[(size_t) di]]) { cold[(size_t) di] = (int) e; }
             } else {
@@ -32329,7 +32349,7 @@ class cuda_backend final : public backend {
         }
         if (hot >= 0) {
             int best = -1;
-            for (int di = 0; di < tp_n_; ++di) {
+            for (int di = 0; di < n_card; ++di) {
                 const int c = cold[(size_t) di];
                 if (c < 0 || !(H[(size_t) hot] > H[(size_t) c] * kMargin + kBonus)) { continue; }
                 if (best < 0 || sum[(size_t) di] < sum[(size_t) best]) { best = di; }
@@ -32361,7 +32381,8 @@ class cuda_backend final : public backend {
     // e leaves the NVMe tier: its ring slot (if it has one) given up, its entry in the NVMe tier's table null
     void settle_off_nvme(LayerGpu & l, uint32_t e) {
         const int32_t sl = l.ssd_slot[e];
-        if (sl >= 0 && (size_t) sl < devs_[0].ssd_slot_owner.size()) { devs_[0].ssd_slot_owner[(size_t) sl] = -1; }
+        DevCtx & rd = settle_ring_dev(l);
+        if (sl >= 0 && (size_t) sl < rd.ssd_slot_owner.size()) { rd.ssd_slot_owner[(size_t) sl] = -1; }
         l.ssd_slot[e] = -1;
         if (l.ovf_helper) {
             l.helper_up_ptrs_h[e] = nullptr;
@@ -32380,8 +32401,7 @@ class cuda_backend final : public backend {
 
     void settle_exchange(const SettleCand & x) {
         ssd_pf_finish();   // (MAYA_NC_SSD_PREFETCH: the ring's owners may change below)
-        std::vector<LayerGpu> & lv = tpmx_block(x.b);
-        LayerGpu & l = lv[0];
+        LayerGpu & l = *settle_prim(x.b);
         const uint32_t h = x.hot, c = x.cold;
         if (x.di < 0) {   // the pool leg: h from the NVMe tier into c's pool slot, c to the NVMe tier
             uint8_t * up = const_cast<uint8_t *>(l.helper_up_ptrs_h[c]);
@@ -32399,15 +32419,15 @@ class cuda_backend final : public backend {
             l.exp_tier[h] = 0;
             ++settle_n_pool_;
         } else {          // the card leg: h onto card di in c's slot, c where h was
-            LayerGpu & lc = lv[(size_t) x.di];
+            LayerGpu & lc = tp_ ? tpmx_block(x.b)[(size_t) x.di] : l;
             uint8_t * up = const_cast<uint8_t *>(lc.up_ptrs_h[c]);
             uint8_t * dn = const_cast<uint8_t *>(lc.dn_ptrs_h[c]);
-            cudaSetDevice(devs_[(size_t) x.di].runtime);
+            cudaSetDevice(devs_[tp_ ? (size_t) x.di : (size_t) l.di].runtime);
             map_h2d(up, l.h_up_src + (size_t) h * l.up_stride, l.up_stride);
             map_h2d(dn, l.h_dn_src + (size_t) h * l.dn_stride, l.dn_stride);
             lc.up_ptrs_h[c] = nullptr;
             lc.dn_ptrs_h[c] = nullptr;
-            l.exp_lead[c]   = (int8_t) -1;
+            if (tp_) { l.exp_lead[c] = (int8_t) -1; }
             if (l.exp_loc[h] == 1) {
                 if (l.helper_up_direct && l.helper_dn_direct) {
                     l.helper_up_ptrs_h[c] = l.helper_up_direct + (size_t) c * l.up_stride;
@@ -32433,14 +32453,29 @@ class cuda_backend final : public backend {
             lc.dn_ptrs_h[h] = dn;
             l.exp_loc[h]  = 0;
             l.exp_tier[h] = 0;
-            l.exp_lead[h] = (int8_t) x.di;
+            if (tp_) { l.exp_lead[h] = (int8_t) x.di; }
             for (RingEvSlab & s : ring_ev_) {   // (MAYA_NC_KV_RING_GROW: a slab's slot now holds h)
                 if (s.blk != x.b || s.di != x.di || !s.buf) { continue; }
                 for (int32_t & se : s.slot_eid) { if (se == (int32_t) c) { se = (int32_t) h; } }
             }
             ++settle_n_card_;
         }
-        ring_upload_tables(x.b);
+        if (tp_) {
+            ring_upload_tables(x.b);
+        } else {   // the one-lead layout: the lead's two tables and the helper's two, as the decode-step swap does
+            const size_t tbytes = (size_t) n_exp_ * sizeof(const uint8_t *);
+            cudaSetDevice(devs_[(size_t) l.di].runtime);
+            NCCK(cudaMemcpy(const_cast<const uint8_t **>(l.up_table_d), l.up_ptrs_h.data(), tbytes, cudaMemcpyHostToDevice));
+            NCCK(cudaMemcpy(const_cast<const uint8_t **>(l.dn_table_d), l.dn_ptrs_h.data(), tbytes, cudaMemcpyHostToDevice));
+            if (helper_di_ >= 0 && l.helper_up_table_d && l.helper_dn_table_d) {
+                cudaSetDevice(devs_[(size_t) helper_di_].runtime);
+                NCCK(cudaMemcpy(const_cast<const uint8_t **>(l.helper_up_table_d), l.helper_up_ptrs_h.data(), tbytes,
+                                cudaMemcpyHostToDevice));
+                NCCK(cudaMemcpy(const_cast<const uint8_t **>(l.helper_dn_table_d), l.helper_dn_ptrs_h.data(), tbytes,
+                                cudaMemcpyHostToDevice));
+            }
+            cudaSetDevice(devs_[0].runtime);
+        }
     }
 
     void settle_spell_end(bool stopped) {
@@ -32506,8 +32541,13 @@ class cuda_backend final : public backend {
     // the hotter first in each), each count made distinct, so that the next load's ranking places them as now
     std::vector<uint64_t> settle_profile_row(uint32_t b, const std::vector<uint64_t> & hits) const {
         const LayerGpu * lp = nullptr;
-        if (b < n_layer_ && b < layers_tp_.size() && !layers_tp_[b].empty()) { lp = &layers_tp_[b][0]; }
-        if (b == n_layer_ && !mtp_tp_.empty()) { lp = &mtp_tp_[0]; }
+        if (tp_) {
+            if (b < n_layer_ && b < layers_tp_.size() && !layers_tp_[b].empty()) { lp = &layers_tp_[b][0]; }
+            if (b == n_layer_ && !mtp_tp_.empty()) { lp = &mtp_tp_[0]; }
+        } else {
+            if (b < n_layer_ && b < layers_.size()) { lp = &layers_[b]; }
+            if (b == n_layer_ && mtp_) { lp = &mtp_layer_; }
+        }
         if (!lp || lp->exp_loc.size() != n_exp_ || hits.size() != n_exp_ || b >= settle_heat_.size() ||
             settle_heat_[b].size() != n_exp_) {
             return hits;
