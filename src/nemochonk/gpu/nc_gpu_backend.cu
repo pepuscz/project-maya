@@ -29129,6 +29129,16 @@ class cuda_backend final : public backend {
     uint8_t * map_stage_h_   = nullptr;
     size_t    map_stage_cap_ = 0;
     int       map_stage_on_  = -1;
+    // MAYA_NC_MOVE_DROP=1 (opt-in): an expert moved while serving (the idle settle, a decode-step swap, a promote
+    // after a prompt lend or a K/V ring shrink) is read from the file mapping once; its pages are dropped right after
+    // the copy, so the gigabytes a settle spell or a promote reads do not push the NVMe keep set
+    // (MAYA_NC_SSD_KEEP_GIB) out of the page cache.  An expert on a card or in the pool never reads them again.
+    // Only with no registered host region (as every other drop: a registered range would be faulted back in)
+    int move_drop_on_ = -1;
+    void move_drop(const uint8_t * src, size_t n) {
+        if (move_drop_on_ < 0) { move_drop_on_ = (env_flag("MAYA_NC_MOVE_DROP") == 1) ? 1 : 0; }
+        if (move_drop_on_ == 1 && host_regs_.regions.empty()) { tiers::drop_clean_pages(src, n); }
+    }
     void map_h2d(void * dst, const uint8_t * src, size_t n) {
 #if defined(MAYA_USE_HIP) && defined(__linux__)
         if (map_stage_on_ < 0) { map_stage_on_ = (env_flag("MAYA_NC_LOAD_STAGE") != 0) ? 1 : 0; }
@@ -29146,11 +29156,13 @@ class cuda_backend final : public backend {
         }
         if (map_stage_on_ == 1 && map_stage_h_ && n <= map_stage_cap_) {
             std::memcpy(map_stage_h_, src, n);
+            move_drop(src, n);
             NCCK(cudaMemcpy(dst, map_stage_h_, n, cudaMemcpyHostToDevice));
             return;
         }
 #endif
         NCCK(cudaMemcpy(dst, src, n, cudaMemcpyHostToDevice));
+        move_drop(src, n);
     }
     std::vector<void *> plain_ram_allocs_;
     std::vector<int32_t> h_rids_;
@@ -31781,6 +31793,7 @@ class cuda_backend final : public backend {
                     cudaSetDevice(devs_[(size_t) di].runtime);
                     NCCK(cudaEventSynchronize(L.ev[L.k]));   // (the buffer's last copy is in)
                     std::memcpy(L.h[L.k], j.src + L.off, n);
+                    move_drop(j.src + L.off, n);
                     NCCK(cudaMemcpyAsync(j.dst + L.off, L.h[L.k], n, cudaMemcpyHostToDevice, L.st));
                     NCCK(cudaEventRecord(L.ev[L.k], L.st));
                     L.k ^= 1;
