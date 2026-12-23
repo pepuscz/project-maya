@@ -15932,16 +15932,8 @@ __global__ void tpf_pack_req_signal_kernel(const float * __restrict__ latent, co
 
 // rmsnorm_add_kernel after the wait for the helper's done flag (tpmx_routed_norm): b (the helper's answer, host-mapped) is read once
 // the flag is seen.  The same arithmetic in the same order as rmsnorm_add_kernel - the result is bit-identical
-__global__ void tpf_rmsnorm_add_wait_kernel(const float * __restrict__ a, const float * b,
-                                            const float * __restrict__ w, float * __restrict__ y,
-                                            int n, float eps, const uint32_t * __restrict__ flag, uint32_t val) {
-    __shared__ float red[8];
-    if (threadIdx.x == 0u) {
-        nc_wait_flag(flag, val);
-    }
-    __syncthreads();
-    __threadfence_system();
-    const int row = (int) blockIdx.x;
+__device__ __forceinline__ void tpf_norm_row(const float * __restrict__ a, const float * b, const float * __restrict__ w,
+                                             float * __restrict__ y, int n, float eps, int row, float * red) {
     const float *          ar = a + (size_t) row * n;
     const volatile float * br = reinterpret_cast<const volatile float *>(b) + (size_t) row * n;
     float *                yr = y + (size_t) row * n;
@@ -15971,6 +15963,79 @@ __global__ void tpf_rmsnorm_add_wait_kernel(const float * __restrict__ a, const 
     for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) {
         const float v = ar[i] + br[i];
         yr[i] = (v * scale) * w[i];
+    }
+}
+__global__ void tpf_rmsnorm_add_wait_kernel(const float * __restrict__ a, const float * b,
+                                            const float * __restrict__ w, float * __restrict__ y,
+                                            int n, float eps, const uint32_t * __restrict__ flag, uint32_t val) {
+    __shared__ float red[8];
+    if (threadIdx.x == 0u) {
+        nc_wait_flag(flag, val);
+    }
+    __syncthreads();
+    __threadfence_system();
+    tpf_norm_row(a, b, w, y, n, eps, (int) blockIdx.x, red);
+}
+
+// MAYA_NC_ATTN_PF (the DS4 engine's DS4_ATTN_PF): the next block's dense weights on this card, the ranges its first
+// launches read (ncpf_build) - read while the card waits for the helper's answer, so they come from the Infinity
+// Cache after it
+struct NcPfSet {
+    static constexpr int kMax = 12;
+    const uint4 * p[kMax];
+    uint32_t      n[kMax];   // (uint4s)
+    int           nr;
+};
+// tpf_rmsnorm_add_wait_kernel's T row blocks first (the same rows, the same arithmetic), then the read ahead's blocks:
+// they read until row block 0 has seen the flag (pw[0], set then) and stop there.  pw[1] counts the blocks done with
+// the stop word (row block 0 and every read-ahead block): the last one puts both words back to 0 for the next launch;
+// pw[2] is the reads' sink
+__global__ void tpf_rmsnorm_add_wait_pf_kernel(const float * __restrict__ a, const float * b,
+                                               const float * __restrict__ w, float * __restrict__ y,
+                                               int n, float eps, const uint32_t * __restrict__ flag, uint32_t val,
+                                               const NcPfSet pf, uint32_t * pw, int T) {
+    __shared__ float red[8];
+    const unsigned parts = gridDim.x - (unsigned) T + 1u;
+    if ((int) blockIdx.x < T) {
+        if (threadIdx.x == 0u) {
+            nc_wait_flag(flag, val);
+            if (blockIdx.x == 0u) {
+                *(volatile uint32_t *) pw = 1u;
+                __threadfence();
+                if (atomicAdd(pw + 1, 1u) == parts - 1u) { pw[1] = 0u; *(volatile uint32_t *) pw = 0u; }
+            }
+        }
+        __syncthreads();
+        __threadfence_system();
+        tpf_norm_row(a, b, w, y, n, eps, (int) blockIdx.x, red);
+        return;
+    }
+    constexpr int U = 8;
+    const size_t st = (size_t) (gridDim.x - (unsigned) T) * blockDim.x;
+    const size_t t0 = (size_t) (blockIdx.x - (unsigned) T) * blockDim.x + threadIdx.x;
+    uint32_t acc = 0u;
+    if (*(volatile const uint32_t *) pw == 0u) {
+        for (int k = 0; k < pf.nr; ++k) {
+            const uint4 * p = pf.p[k];
+            const size_t  m = pf.n[k];
+            bool stop = false;
+            for (size_t i = t0; i < m; i += U * st) {
+                uint4 v[U];
+#pragma unroll
+                for (int u = 0; u < U; ++u) { v[u] = i + u * st < m ? p[i + u * st] : make_uint4(0u, 0u, 0u, 0u); }
+                const uint32_t sv = *(volatile const uint32_t *) pw;
+#pragma unroll
+                for (int u = 0; u < U; ++u) { acc ^= v[u].x ^ v[u].y ^ v[u].z ^ v[u].w; }
+                if (sv != 0u) { stop = true; break; }
+            }
+            if (stop) { break; }
+        }
+    }
+    if (acc == 0x9e3779b9u) { atomicAdd(pw + 2, 1u); }
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        __threadfence();
+        if (atomicAdd(pw + 1, 1u) == parts - 1u) { pw[1] = 0u; *(volatile uint32_t *) pw = 0u; }
     }
 }
 
@@ -25157,6 +25222,7 @@ class cuda_backend final : public backend {
         }
         // MAYA_NC_TP_FLAG_SYNC: after the tensor-parallel load (the exchange slots exist then; init_helper_exchange)
         if (tp_ && tp_mixed_) { init_tp_flags(); }
+        if (tp_ && tp_mixed_) { init_attn_pf(); }   // (MAYA_NC_ATTN_PF)
         if (tp_ && tp_mixed_) { init_decode_nosync(); }   // (MAYA_NC_DECODE_NOSYNC)
         report_tp_nvme_blocks();
         weights_bytes_ = uploaded_vram;
@@ -29656,6 +29722,14 @@ class cuda_backend final : public backend {
     uint32_t * d_tpf_[kMaxTpDevs] = {};
     uint32_t * d_tpf_helper_ = nullptr;
     std::vector<uint32_t> tpf_val_;
+    // MAYA_NC_ATTN_PF=<MiB> (opt-in, with MAYA_NC_TP_FLAG_SYNC and MAYA_NC_MOE_LATE_PART): a MoE block's wait for the
+    // helper's answer reads the next block's dense weights on the card (tpf_rmsnorm_add_wait_pf_kernel).  ncpf_sets_
+    // [layer][card]: the next block's ranges; ncpf_w_: each card's stop word, count and sink; ncpf_blocks_: the read
+    // ahead's blocks (MAYA_NC_ATTN_PF_BLOCKS, default two a compute unit)
+    std::vector<std::vector<NcPfSet>> ncpf_sets_;
+    uint32_t * ncpf_w_[kMaxTpDevs] = {};
+    int        ncpf_blocks_[kMaxTpDevs] = {};
+    bool       ncpf_on_ = false;
     std::vector<uint8_t>  tpf_live_;
     uint64_t tpf_blocks_ = 0, tpf_other_ = 0;   // (the MoE blocks of decode rounds that went by flag / by event)
 
@@ -30201,6 +30275,67 @@ class cuda_backend final : public backend {
 
     // MAYA_NC_TP_FLAG_SYNC=1: the flag words of every exchange slot, mapped on every lead card and the helper.  Needs
     // the zero-copy request and answer (the default with an integrated helper).  Off when anything is missing
+    void init_attn_pf() {
+#if !defined(MAYA_USE_SYCL)
+        const char * v = std::getenv("MAYA_NC_ATTN_PF");
+        const int    mib = v ? std::atoi(v) : 0;
+        if (mib <= 0) { return; }
+        if (!tpf_on_ || !tpmx_late_part_) {
+            std::fprintf(stderr, "maya-nemochonk: MAYA_NC_ATTN_PF=%d ignored: it needs MAYA_NC_TP_FLAG_SYNC=1 and "
+                                 "MAYA_NC_MOE_LATE_PART=1\n", mib);
+            return;
+        }
+        const uint64_t cap = (uint64_t) mib << 20;
+        ncpf_sets_.assign(n_layer_, std::vector<NcPfSet>((size_t) tp_n_));
+        size_t most = 0;
+        int    sets = 0, cut = 0;
+        for (uint32_t il = 0; il + 1 < n_layer_; ++il) {
+            if (layers_tp_[il].size() < (size_t) tp_n_ || layers_tp_[il + 1].size() < (size_t) tp_n_) { continue; }
+            for (int di = 0; di < tp_n_; ++di) {
+                const LayerGpu & nx = layers_tp_[il + 1][(size_t) di];
+                NcPfSet &        ps = ncpf_sets_[il][(size_t) di];
+                ps.nr = 0;
+                uint64_t bytes = 0;
+                auto mat = [&](const DevMat & m) {
+                    if (m.d == nullptr || m.n_in <= 0 || m.n_out <= 0) { return; }
+                    uint64_t b = nc_exl3_is(m.type) ? nc_exl3_svh_off(m.type, m.n_in, m.n_out)
+                                                    : m.rb * (uint64_t) m.n_out;
+                    if (b == 0) { return; }
+                    if (bytes + b > cap) { b = cap > bytes ? cap - bytes : 0; }
+                    const uintptr_t a0 = ((uintptr_t) m.d + 15) & ~(uintptr_t) 15;
+                    const uintptr_t a1 = ((uintptr_t) m.d + b) & ~(uintptr_t) 15;
+                    if (a1 <= a0) { return; }
+                    if (ps.nr == NcPfSet::kMax) { ++cut; return; }
+                    ps.p[ps.nr] = reinterpret_cast<const uint4 *>(a0);
+                    ps.n[ps.nr++] = (uint32_t) ((a1 - a0) / 16);
+                    bytes += a1 - a0;
+                };
+                // (in the order the card reads them after the wait: this block's latent up first, then the next
+                //  block's first matrices; what the cap leaves out is read later anyway)
+                mat(layers_tp_[il][(size_t) di].ffn_latent_up);
+                mat(nx.wq); mat(nx.wk); mat(nx.wv); mat(nx.wgate); mat(nx.ssm_alpha); mat(nx.ssm_beta);
+                mat(nx.idx_q_b); mat(nx.idx_k); mat(nx.idx_proj);
+                if (ps.nr > 0) { ++sets; }
+                most = std::max<size_t>(most, (size_t) bytes);
+            }
+        }
+        for (int di = 0; di < tp_n_; ++di) {
+            cudaSetDevice(devs_[(size_t) di].runtime);
+            NCCK(cudaMalloc(&ncpf_w_[di], 4 * sizeof(uint32_t)));
+            NCCK(cudaMemset(ncpf_w_[di], 0, 4 * sizeof(uint32_t)));
+            const int cus = std::max(1, devs_[(size_t) di].ws.n_sm);   // (as HIP counts them: an XTX's 48 WGPs)
+            const char * bv = std::getenv("MAYA_NC_ATTN_PF_BLOCKS");
+            ncpf_blocks_[di] = (bv && std::atoi(bv) > 0) ? std::atoi(bv) : std::max(1, 2 * cus);
+        }
+        cudaSetDevice(devs_[0].runtime);
+        ncpf_on_ = sets > 0;
+        std::fprintf(stderr, "maya-nemochonk: MAYA_NC_ATTN_PF=%d: the wait for the helper's answer reads the next "
+                             "block's dense weights ahead: %d block-cards, up to %.1f MiB a set, %d blocks on card 0%s\n",
+                     mib, sets, (double) most / (double) (1u << 20), ncpf_blocks_[0],
+                     cut > 0 ? " (some matrices past a set's 12 ranges left out)" : "");
+#endif
+    }
+
     void init_tp_flags() {
 #if !defined(MAYA_USE_SYCL)
         if (env_flag("MAYA_NC_TP_FLAG_SYNC") != 1) { return; }
@@ -43545,6 +43680,16 @@ class cuda_backend final : public backend {
         const int ex_idx = (l.is_mtp ? mtp_tp_[0] : layers_tp_[l.layer_idx][0]).exch_idx;
         const HelperExchSlot & ex = exch_[(size_t) ex_idx];
 #if !defined(MAYA_USE_SYCL)
+        if (tpf_live(ex_idx) && ncpf_on_ && !l.is_mtp && di < kMaxTpDevs && ncpf_w_[di] != nullptr &&
+            (size_t) l.layer_idx < ncpf_sets_.size() && ncpf_sets_[(size_t) l.layer_idx][(size_t) di].nr > 0) {
+            // (MAYA_NC_ATTN_PF: the same rows, and the next block's dense weights read while the card waits)
+            tpf_rmsnorm_add_wait_pf_kernel<<<T + ncpf_blocks_[di], 256, 0, st>>>(
+                w.routed, ex.d_tp_out[di], l.ffn_routed_norm, w.routed_norm, (int) L_, rms_eps_,
+                tpf_word(di, ex_idx, true), tpf_val_[(size_t) ex_idx], ncpf_sets_[(size_t) l.layer_idx][(size_t) di],
+                ncpf_w_[di], T);
+            NCCK(cudaGetLastError());
+            return;
+        }
         if (tpf_live(ex_idx)) {   // MAYA_NC_TP_FLAG_SYNC: the wait for the done flag inside the norm's launch
             tpf_rmsnorm_add_wait_kernel<<<T, 256, 0, st>>>(w.routed, ex.d_tp_out[di], l.ffn_routed_norm,
                                                            w.routed_norm, (int) L_, rms_eps_,
