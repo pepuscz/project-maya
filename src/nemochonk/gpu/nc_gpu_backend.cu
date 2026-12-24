@@ -44467,6 +44467,54 @@ class cuda_backend final : public backend {
         return h;
     }
 
+    // MAYA_NC_AR_WATCH_S=N (opt-in diagnostic, 5..3600): the host's wait for a card's all-reduce copy polls, and
+    // when it has waited N seconds it prints, once a wait, which card / slot / piece it waits for and the state of
+    // every device's exchange events (ready or pending), then keeps waiting.  For the two-card prefill stall: names
+    // the event - and so the card and stream - nothing has completed.  Unset: cudaEventSynchronize as before
+    void ar_dma_wait(int di, int slot, int s) {
+        static const int watch_s = [] {
+            const char * v = std::getenv("MAYA_NC_AR_WATCH_S");
+            const int n = v ? std::atoi(v) : 0;
+            return (n >= 5 && n <= 3600) ? n : 0;
+        }();
+        DevCtx & d = devs_[(size_t) di];
+        cudaSetDevice(d.runtime);
+        if (watch_s == 0) {
+            NCCK(cudaEventSynchronize(d.ev_d2h[s]));
+            return;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        for (;;) {
+            const cudaError_t q = cudaEventQuery(d.ev_d2h[s]);
+            if (q == cudaSuccess) { return; }
+            if (q != cudaErrorNotReady) { NCCK(q); }
+            if (std::chrono::steady_clock::now() - t0 >= std::chrono::seconds(watch_s)) { break; }
+            std::this_thread::sleep_for(std::chrono::microseconds(20));
+        }
+        auto st = [](cudaEvent_t e) -> const char * {
+            if (e == nullptr) { return "-"; }
+            const cudaError_t r = cudaEventQuery(e);
+            if (r == cudaSuccess) { return "ready"; }
+            if (r == cudaErrorNotReady) { cudaGetLastError(); return "PENDING"; }
+            cudaGetLastError();
+            return "error";
+        };
+        std::fprintf(stderr, "maya-nemochonk: MAYA_NC_AR_WATCH_S: %d s waiting for card %d's all-reduce copy "
+                             "(slot %d, piece %d)\n", watch_s, di, slot, s);
+        for (size_t i = 0; i < devs_.size(); ++i) {
+            DevCtx & e = devs_[i];
+            cudaSetDevice(e.runtime);
+            std::fprintf(stderr, "maya-nemochonk:   device %zu%s: pack %s d2h %s/%s/%s/%s h2d %s/%s req %s/%s done %s/%s "
+                                 "moe_start %s ids %s\n", i, (int) i == helper_di_ ? " (helper)" : "",
+                         st(e.ev_pack), st(e.ev_d2h[0]), st(e.ev_d2h[1]), st(e.ev_d2h[2]), st(e.ev_d2h[3]),
+                         st(e.ev_h2d_done), st(e.ev_h2d_done1), st(e.ev_req[0]), st(e.ev_req[1]),
+                         st(e.ev_done[0]), st(e.ev_done[1]), st(e.ev_moe_start), st(e.ev_ids));
+        }
+        std::fflush(stderr);
+        cudaSetDevice(d.runtime);
+        NCCK(cudaEventSynchronize(d.ev_d2h[s]));
+    }
+
     void tp_ar_dma_drive(const DmaArHandle & h) {
         if (h.is_i8) {
             const int8_t * h_q_ins[kMaxTpDevs];
@@ -44481,10 +44529,7 @@ class cuda_backend final : public backend {
                 const int b0 = (s * h.n_blks) / h.P;
                 const int b1 = ((s + 1) * h.n_blks) / h.P;
                 const int bn = b1 - b0;
-                for (int di = 0; di < tp_n_; ++di) {
-                    cudaSetDevice(devs_[(size_t) di].runtime);
-                    NCCK(cudaEventSynchronize(devs_[(size_t) di].ev_d2h[s]));
-                }
+                for (int di = 0; di < tp_n_; ++di) { ar_dma_wait(di, h.slot, s); }
                 nc::i8_blk256_allreduce_sum_cpu(*ar_pool_, h_q_ins, h_s_ins, tp_n_,
                                                 h_q_out, h_s_out, (size_t) b0, (size_t) bn);
                 for (int di = 0; di < tp_n_; ++di) {
@@ -44511,8 +44556,7 @@ class cuda_backend final : public backend {
                 const int p1 = ((s + 1) * h.n4) / h.P;
                 const int pn = p1 - p0;
                 for (int di = 0; di < tp_n_; ++di) {
-                    cudaSetDevice(devs_[(size_t) di].runtime);
-                    NCCK(cudaEventSynchronize(devs_[(size_t) di].ev_d2h[s]));
+                    ar_dma_wait(di, h.slot, s);
                     h_ins_s[di] = h_ins[di] + (size_t) p0 * 4u;
                 }
                 nc::f16_allreduce_sum_cpu(*ar_pool_, h_ins_s, tp_n_, h_out + (size_t) p0 * 4u, (size_t) pn * 4u);
