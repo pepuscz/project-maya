@@ -29352,6 +29352,17 @@ class cuda_backend final : public backend {
     // (per device - the cards, then the helper at tp_n_ - per parity: ids | set up | set down | restore up | down)
     int          fl_C_   = 0;
     int64_t      fl_min_ = 32768;
+    // MAYA_NC_VRAM_RESERVE_MB=N: the VRAM a card keeps free when the K/V ring, its mirror, a prompt lend or a promote
+    // takes the rest (default 256).  A card packed that close leaves the driver no room to bring an evicted buffer
+    // back; more is the headroom test of the two-card prefill stall
+    static uint64_t vram_reserve_b() {
+        static const uint64_t b = []() {
+            const char * s = std::getenv("MAYA_NC_VRAM_RESERVE_MB");
+            const long long v = (s && *s) ? std::atoll(s) : 0;
+            return (uint64_t) (v > 0 ? v : 256) << 20;
+        }();
+        return b;
+    }
     static int64_t lend_step_min() {   // MAYA_NC_LEND_STEP_MIN (0: unset)
         static const int64_t v = [] {
             const char * e = std::getenv("MAYA_NC_LEND_STEP_MIN");
@@ -31469,7 +31480,7 @@ class cuda_backend final : public backend {
         bool grow = false;
         for (size_t di = 0; di < devs_.size(); ++di) { if (has[di] && kvm_cap_[di] < need) { grow = true; } }
         if (!grow) { return; }
-        constexpr uint64_t kReserve = 256ull << 20;
+        const uint64_t kReserve = vram_reserve_b();
         drain_mixed_helper_if_needed();
         if (ssd_late_.active) { resolve_ssd_late(devs_[0]); }
         for (size_t di = 0; di < devs_.size(); ++di) {
@@ -31889,7 +31900,7 @@ class cuda_backend final : public backend {
     bool fl_ready() const { return fl_C_ > 0 && fl_init_ && fl_host_[0] && !fl_dev_[0][0].empty(); }
     void lm_lend_take() {
         const auto t0 = std::chrono::steady_clock::now();
-        constexpr uint64_t kReserve = 256ull << 20;
+        const uint64_t kReserve = vram_reserve_b();
         const size_t   sb_bytes = (size_t) std::max(batch_max_, 1) * (size_t) S_ * (size_t) E_ * sizeof(float);
         const int      extra    = std::max(0, lm_lend_S_ - lm_base_S_);
         if (fl_C_ > 0 && !fl_init_) { fl_init(); }
@@ -31977,7 +31988,7 @@ class cuda_backend final : public backend {
     }
     void lm_lend_promote() {
         const auto t0 = std::chrono::steady_clock::now();
-        constexpr uint64_t kReserve = 256ull << 20;
+        const uint64_t kReserve = vram_reserve_b();
         const uint32_t n_prom = (tp_mixed_ && ring_demoted_ > 0) ? kv_ring_promote(kReserve) : 0u;
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         std::fprintf(stderr, "maya-nemochonk: prompt lend: back to %d batches a step, %u experts promoted (%llu off the "
@@ -32258,7 +32269,7 @@ class cuda_backend final : public backend {
         const int64_t old_r  = kv_res_;
         const int64_t old_ri = idx_res_;
         iwant = idx_res_ > 0 ? std::max(iwant, want) : 0;
-        constexpr uint64_t kReserve = 256ull << 20;   // VRAM a card keeps free beside the ring
+        const uint64_t kReserve = vram_reserve_b();   // VRAM a card keeps free beside the ring
         // every queue empty: the helper's, an open late NVMe check, every device
         drain_mixed_helper_if_needed();
         if (ssd_late_.active) { resolve_ssd_late(devs_[0]); }
