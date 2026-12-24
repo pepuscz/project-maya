@@ -29254,6 +29254,7 @@ class cuda_backend final : public backend {
     int64_t  kv_lazy_rows_ = 0;       // the rows of one chunk: every host buffer of a sequence, rows of the f16 width
     bool     kv_lazy_full_ = false;   // a re-registration moved the device address: whole buffers from then on
     bool     kv_lazy_said_ = false;   // (the device-pointer finding, printed once)
+    bool     kv_nomove_said_ = false;   // (MAYA_NC_KV_HOST_NOMOVE: a lock that failed, said once)
     std::string kv_str_;
     std::vector<DevCtx> devs_;
     std::vector<LayerGpu> layers_;
@@ -33051,6 +33052,14 @@ class cuda_backend final : public backend {
         return false;
 #endif
     }
+    // MAYA_NC_KV_HOST_NOMOVE=1: the registered host KV kept in place - no transparent huge pages on its reservation
+    // and the registered rows locked (mlock), so with vm.compact_unevictable_allowed=0 neither khugepaged nor
+    // compaction migrates them.  A migration of a registered (HMM userptr) page evicts the process's GPU queues
+    // until the driver restores them; a long prompt that streams the NVMe tier makes many of those.  Off: as before
+    static bool kv_host_nomove() {
+        static const bool on = (env_flag("MAYA_NC_KV_HOST_NOMOVE") == 1);
+        return on;
+    }
     // the reservation of s: lz_bytes from a 2 MiB boundary (anonymous, private, no swap reserved, no page touched)
     void lz_reserve(SeqGpu & s, size_t bytes) {
 #if defined(__linux__) && !defined(MAYA_USE_SYCL)
@@ -33060,6 +33069,7 @@ class cuda_backend final : public backend {
             throw error(strf_("cuda backend: MAYA_NC_KV_HOST_LAZY: reserving %.2f GiB of host KV failed (%s)",
                               (double) bytes / (double) (1ull << 30), std::strerror(errno)));
         }
+        if (kv_host_nomove()) { (void) ::madvise(p, bytes + kLzAlign, MADV_NOHUGEPAGE); }   // (no THP collapse moves)
         s.lz_map   = static_cast<uint8_t *>(p);
         s.lz_base  = s.lz_map + (lz_align((size_t) reinterpret_cast<uintptr_t>(s.lz_map)) -
                                  (size_t) reinterpret_cast<uintptr_t>(s.lz_map));
@@ -33134,6 +33144,7 @@ class cuda_backend final : public backend {
         if (!h || want == old) { return false; }
         cudaSetDevice(devs_[(size_t) kv.di].runtime);
         if (old > 0) {
+            if (kv_host_nomove()) { (void) ::munlock(h, old); }
             NCCK(cudaHostUnregister(h));
             reg = 0;
         }
@@ -33153,6 +33164,12 @@ class cuda_backend final : public backend {
                               (double) want / 1048576.0, cudaGetErrorString(err)));
         }
         reg = want;
+        if (kv_host_nomove() && ::mlock(h, want) != 0 && !kv_nomove_said_) {
+            kv_nomove_said_ = true;
+            std::fprintf(stderr, "maya-nemochonk: MAYA_NC_KV_HOST_NOMOVE: locking %.0f MiB of host KV failed (%s) - "
+                                 "raise LimitMEMLOCK; the rows stay movable\n", (double) want / 1048576.0,
+                         std::strerror(errno));
+        }
         uint8_t * dp = nullptr;
         NCCK(cudaHostGetDevicePointer(&dp, h, 0));
         if (!kv_lazy_said_) {
