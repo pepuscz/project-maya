@@ -21152,7 +21152,15 @@ class cuda_backend final : public backend {
                                      vw_max_bytes + volta_ws_extra + long_ctx_ws_extra + ws_margin_extra +
                                      ws_margin_dense;
 #endif
-        const uint64_t ws_margin_n = (192ull << 20) + vw_max_bytes + ws_margin_extra + ws_margin_dense;
+        // (MAYA_NC_WS_MARGIN_N_MIB adds to the cards after the first only: with tensor parallel the second card ended
+        //  the load ~25 MiB from full, where the driver had no room to bring an evicted buffer back - the two-card
+        //  prefill stall - while card 0 kept more; this gives that card room without taking experts off the first)
+        const uint64_t ws_margin_n_extra = [] {
+            const char * v = std::getenv("MAYA_NC_WS_MARGIN_N_MIB");
+            const long long n = v ? std::atoll(v) : 0;
+            return (n > 0 && n <= 16384) ? ((uint64_t) n << 20) : 0ull;
+        }();
+        const uint64_t ws_margin_n = (192ull << 20) + vw_max_bytes + ws_margin_extra + ws_margin_dense + ws_margin_n_extra;
         const uint64_t helper_ws_margin = (256ull << 20) + ws_margin_extra;
         uint64_t gpu0_fixed = global_bytes + ws_margin_0 + (mtp_ ? mtp_mand_bytes + kv_state_bytes : 0);
         uint64_t total_mand_est = 0;
