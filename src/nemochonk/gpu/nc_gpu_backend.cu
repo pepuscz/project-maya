@@ -26217,6 +26217,17 @@ class cuda_backend final : public backend {
                             if (const char * mv = std::getenv("MAYA_NC_PROMPT_FLOW_MIN")) {
                                 fl_min_ = std::max<int64_t>(0, std::strtoll(mv, nullptr, 10));
                             }
+                            // MAYA_NC_PROMPT_FLOW_MAX=P (opt-in): no flow in a step that starts at P positions or
+                            // more (the lend stays): with a long context the cards' attention grows and they bound
+                            // the step - 416 at 128K: XTX kernels 63 %, helper 34 % busy - so the helper's hottest
+                            // experts stay on the helper
+                            if (const char * xv = std::getenv("MAYA_NC_PROMPT_FLOW_MAX")) {
+                                fl_max_ = std::max<int64_t>(0, std::strtoll(xv, nullptr, 10));
+                                if (fl_max_ > 0) {
+                                    std::fprintf(stderr, "maya-nemochonk: prompt flow: off in steps from %lld positions "
+                                                 "on (MAYA_NC_PROMPT_FLOW_MAX)\n", (long long) fl_max_);
+                                }
+                            }
                             std::fprintf(stderr, "maya-nemochonk: prompt flow: a prompt step's MoE blocks (from %lld "
                                          "positions on) run up to %d of the helper's hottest experts a card, copied "
                                          "out of its pool block by block; two slabs of %d experts a card come from "
@@ -29360,6 +29371,7 @@ class cuda_backend final : public backend {
     // (per device - the cards, then the helper at tp_n_ - per parity: ids | set up | set down | restore up | down)
     int          fl_C_   = 0;
     int64_t      fl_min_ = 32768;
+    int64_t      fl_max_ = 0;
     // MAYA_NC_VRAM_RESERVE_MB=N: the VRAM a card keeps free when the K/V ring, its mirror, a prompt lend or a promote
     // takes the rest (default 256).  A card packed that close leaves the driver no room to bring an evicted buffer
     // back; more is the headroom test of the two-card prefill stall
@@ -45778,7 +45790,7 @@ class cuda_backend final : public backend {
         }
         uint32_t sync_off = 0;
         // MAYA_NC_PROMPT_FLOW: the first MoE block staged now, each next one while the one before runs
-        const bool flow = fl_ready() && lm_lent_;
+        const bool flow = fl_ready() && lm_lent_ && (fl_max_ <= 0 || len0 < fl_max_);
         auto next_moe = [&](uint32_t from) {
             for (uint32_t j = from; j < n_layer_; ++j) {
                 if (layers_tp_[j][0].ffn == ffn_kind::moe) { return j; }
