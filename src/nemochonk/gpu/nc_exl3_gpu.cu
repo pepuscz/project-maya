@@ -1503,7 +1503,7 @@ static bool nc_exl3_nt() { return false; }
 static bool nc_dense_nt() { return false; }
 #endif
 
-// MAYA_NC_EXL3_WMMA<dev>, else MAYA_NC_EXL3_WMMA (opt-in, gfx11): 16 or 32 - the pairs a pass of the current device's
+// MAYA_NC_EXL3_WMMA<dev>, else MAYA_NC_EXL3_WMMA (opt-in, gfx11): 16, 32 or 64 - the pairs a pass of the current device's
 // grouped expert kernels in a prompt batch (more than kTok rows), on the matrix cores.  0 / unset: 8 a pass, as before
 static int nc_exl3_wmma() {
 #if defined(NC_EXL3_WMMA)
@@ -1517,7 +1517,7 @@ static int nc_exl3_wmma() {
         cudaDeviceProp p{};
         const bool gfx11 = n >= 16 && cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
                            std::strncmp(p.gcnArchName, "gfx11", 5) == 0;
-        known[dev] = 1 + (!gfx11 ? 0 : n >= 32 ? 32 : 16);
+        known[dev] = 1 + (!gfx11 ? 0 : n >= 64 ? 64 : n >= 32 ? 32 : 16);
     }
     return known[dev] - 1;
 #else
@@ -1547,6 +1547,7 @@ template <int K2, int cb> struct RunUpGrp {
 #if defined(NC_EXL3_WMMA)
         if (T > kTok) {
             const int nr = nc_exl3_wmma();
+            if (nr == 64) { nc_up_grp_wmma_kernel<K2, cb, 64><<<grid, kThreads, 0, s>>>(a); return; }
             if (nr == 32) { nc_up_grp_wmma_kernel<K2, cb, 32><<<grid, kThreads, 0, s>>>(a); return; }
             if (nr == 16) { nc_up_grp_wmma_kernel<K2, cb, 16><<<grid, kThreads, 0, s>>>(a); return; }
         }
@@ -1568,6 +1569,7 @@ template <int K2, int cb> struct RunDownGrp {
 #if defined(NC_EXL3_WMMA)
         if (T > kTok) {
             const int nr = nc_exl3_wmma();
+            if (nr == 64) { nc_down_grp_wmma_kernel<K2, cb, 64><<<grid, kThreads, 0, s>>>(a); return; }
             if (nr == 32) { nc_down_grp_wmma_kernel<K2, cb, 32><<<grid, kThreads, 0, s>>>(a); return; }
             if (nr == 16) { nc_down_grp_wmma_kernel<K2, cb, 16><<<grid, kThreads, 0, s>>>(a); return; }
         }
