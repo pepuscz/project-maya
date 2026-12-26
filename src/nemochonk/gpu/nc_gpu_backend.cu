@@ -43985,6 +43985,16 @@ class cuda_backend final : public backend {
         return lv;
     }
     static bool prompt_exp_ar_on() { return prompt_exp_ar_level() >= 1; }
+    // MAYA_NC_PROMPT_EXP_AR2_MIN=N (default 1024): =2's split only in batches of at least N rows - two all-reduces
+    // cost a small batch (a follow-up's delta, a decode verify window) more than the overlap gives back (420:
+    // follow-up +19 %, decode -7 % with no floor)
+    static int prompt_exp_ar2_min() {
+        static const int n = [] {
+            const char * v = std::getenv("MAYA_NC_PROMPT_EXP_AR2_MIN");
+            return v ? std::max(9, std::atoi(v)) : 1024;
+        }();
+        return n;
+    }
 
     // The routed norm of a MoE block on card di after the pair all-reduce.  late_slot >= 0 (MAYA_NC_MOE_LATE_PART):
     // the helper's answer in that exchange slot is not in the all-reduced sum yet - the card's stream waits for the
@@ -45435,8 +45445,8 @@ class cuda_backend final : public backend {
                     NCCK(cudaGetLastError());
                 }
                 if (rs_tp && is_moe) { tpmx_rs_sync(RS_WRITE); }
-                if (tpmx_moe && tpx_inline_ && prompt_exp_ar_level() >= 2 && use_dma_ar && !split_ww &&
-                    (tl4 & 63) == 0 && (te4 & 63) == 0 && tl4 >= 256 && te4 >= 256) {
+                if (tpmx_moe && tpx_inline_ && prompt_exp_ar_level() >= 2 && T >= prompt_exp_ar2_min() &&
+                    use_dma_ar && !split_ww && (tl4 & 63) == 0 && (te4 & 63) == 0 && tl4 >= 256 && te4 >= 256) {
                     // MAYA_NC_PROMPT_EXP_AR=2: the block's pair all-reduce as two - the routed partials (w.routed) and
                     // the shared expert's slices (w.ffn_out) - each beside compute:
                     //   shared expert [0, c0) ; the helper's sum joins on the first card ; routed AR (slot 1) out
