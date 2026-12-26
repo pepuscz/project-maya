@@ -43842,6 +43842,13 @@ class cuda_backend final : public backend {
         return on;
     }
 
+    // MAYA_NC_PROMPT_HELPER_AHEAD: may this prompt sub-batch's block send the next one's request (tpmx_route_ahead)
+    bool helper_ahead_ok(uint32_t il, int T, int late_slot) const {
+        return prompt_helper_ahead_on() && tpa_next_T_ >= 9 && T >= 9 && !rs_on_ && tpa_next_streams_ != nullptr &&
+               tpa_layer_ == nullptr && tp_ids_check_ <= 0 && late_slot < 0 && layers_tp_[il][0].has_helper &&
+               !tpf_layer_ok(layers_tp_[il][0], tpa_next_T_);
+    }
+
     // The first card's reads of a MoE block (block_reads in the layer loop, the same launches): w.x and w.shortcut
     void tpmx_block_reads_moe(LayerGpu & l, Workspace & w, int T, cudaStream_t st) {
         if ((E_ & 3) == 0 && E_ <= wide_fuse_max_e_ && (S_ == 3 || S_ == 4)) {
@@ -45619,6 +45626,11 @@ class cuda_backend final : public backend {
                     // card, the routed norm, the latent-up and the write - the loops below, as for the sliced experts.
                     if (tpmx_experts(layers_tp_[il], T, tpmx_slot)) { tpmx_late = tpmx_slot; }
                 }
+                if (!use_dma_ar && tp_n_ == 1 && tpmx_moe && helper_ahead_ok(il, T, tpmx_late)) {
+                    // (MAYA_NC_PROMPT_HELPER_AHEAD, one lead card: no host all-reduce to hide it in - the next
+                    //  sub-batch's request goes right behind this block's helper sum, before the local all-reduce)
+                    tpmx_route_ahead(layers_tp_[il]);
+                }
                 if (!use_dma_ar) {
                     for (int di = 0; di < tp_n_; ++di) {
                         DevCtx & d = devs_[(size_t) di];
@@ -45685,10 +45697,7 @@ class cuda_backend final : public backend {
                         auto x2 = [&](int di) { return devs_[(size_t) di].ws.ffn_out; };
                         auto null_f  = [&](int) -> float * { return nullptr; };
                         auto null_cf = [&](int) -> const float * { return nullptr; };
-                        if (tpmx_moe && prompt_helper_ahead_on() && tpa_next_T_ >= 9 && T >= 9 && !rs_on_ &&
-                            tpa_next_streams_ != nullptr && tpa_layer_ == nullptr && tp_ids_check_ <= 0 &&
-                            tpmx_late < 0 && layers_tp_[il][0].has_helper &&
-                            !tpf_layer_ok(layers_tp_[il][0], tpa_next_T_)) {
+                        if (tpmx_moe && helper_ahead_ok(il, T, tpmx_late)) {
                             const DmaArHandle h_pr = tp_ar_dma_begin<2>(0, tl4, te4, x1, x2);
                             tpmx_route_ahead(layers_tp_[il]);
                             tp_ar_dma_drive(h_pr);
