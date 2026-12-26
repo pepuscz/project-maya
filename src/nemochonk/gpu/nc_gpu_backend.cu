@@ -29352,6 +29352,7 @@ class cuda_backend final : public backend {
     uint32_t tpx_early_ = 0;
     bool     tpx_inline_ = false;          // (MAYA_NC_PROMPT_EXP_AR: tpx_early_'s launches were on the cards' streams)
     uint64_t tpx_prompt_blocks_ = 0;       // (MoE blocks of prompt batches whose experts went out inline)
+    uint64_t tpx_prompt_ar2_blocks_ = 0;   // (MAYA_NC_PROMPT_EXP_AR=2: of those, the pair all-reduce split in two)
     uint64_t tpx_blocks_ = 0, tpx_plain_ = 0;   // (blocks that went early / MoE blocks that did not: timed, not EXL3)
     // MAYA_NC_LAUNCH_FIRST=1 (with MAYA_NC_PROMPT_SUBBATCH): between two sub-batches of a block the host waits for
     // the first card's request (the ids it counts) instead of draining the first card's stream
@@ -43967,17 +43968,23 @@ class cuda_backend final : public backend {
         ++tpx_prompt_blocks_;
         cudaSetDevice(devs_[0].runtime);
     }
-    static bool prompt_exp_ar_on() {
-        static const bool on = [] {
-            const bool v = env_flag("MAYA_NC_PROMPT_EXP_AR") == 1;
-            if (v) {
+    // MAYA_NC_PROMPT_EXP_AR: 1 = the routed experts beside the mixer all-reduce, 2 = also the pair all-reduce split
+    // in two beside the shared expert and the latent-up (see the layer loop); else 0
+    static int prompt_exp_ar_level() {
+        static const int lv = [] {
+            const char * v = std::getenv("MAYA_NC_PROMPT_EXP_AR");
+            const int n = (v && (std::strcmp(v, "1") == 0 || std::strcmp(v, "2") == 0)) ? std::atoi(v) : 0;
+            if (n >= 1) {
                 std::fprintf(stderr, "maya-nemochonk: prompt expert overlap: a prompt batch's routed experts run on "
-                                     "each card between the mixer all-reduce's pack and unpack (MAYA_NC_PROMPT_EXP_AR)\n");
+                                     "each card between the mixer all-reduce's pack and unpack%s (MAYA_NC_PROMPT_EXP_AR=%d)\n",
+                             n >= 2 ? ", and the pair all-reduce goes in two beside the shared expert and the latent-up"
+                                    : "", n);
             }
-            return v;
+            return n;
         }();
-        return on;
+        return lv;
     }
+    static bool prompt_exp_ar_on() { return prompt_exp_ar_level() >= 1; }
 
     // The routed norm of a MoE block on card di after the pair all-reduce.  late_slot >= 0 (MAYA_NC_MOE_LATE_PART):
     // the helper's answer in that exchange slot is not in the all-reduced sum yet - the card's stream waits for the
@@ -45428,6 +45435,84 @@ class cuda_backend final : public backend {
                     NCCK(cudaGetLastError());
                 }
                 if (rs_tp && is_moe) { tpmx_rs_sync(RS_WRITE); }
+                if (tpmx_moe && tpx_inline_ && prompt_exp_ar_level() >= 2 && use_dma_ar && !split_ww &&
+                    (tl4 & 63) == 0 && (te4 & 63) == 0 && tl4 >= 256 && te4 >= 256) {
+                    // MAYA_NC_PROMPT_EXP_AR=2: the block's pair all-reduce as two - the routed partials (w.routed) and
+                    // the shared expert's slices (w.ffn_out) - each beside compute:
+                    //   shared expert [0, c0) ; the helper's sum joins on the first card ; routed AR (slot 1) out
+                    //   || shared expert [c0, T) ; ffn_out AR (slot 0) out || routed unpack + norm + latent-up ;
+                    //   ffn_out unpack ; write.
+                    // Both lengths are whole 256-value blocks, so the int8 blocks, their scales and the host's sums
+                    // are the ones the single pair all-reduce (MODE 2: routed then ffn_out) makes: bit-identical
+                    const uint32_t early = tpx_early_;
+                    tpx_early_  = 0;
+                    tpx_inline_ = false;
+                    auto null_f  = [&](int) -> float * { return nullptr; };
+                    auto null_cf = [&](int) -> const float * { return nullptr; };
+                    int c0 = ((T / 2) + 63) & ~63;
+                    if (c0 >= T) { c0 = T; }
+                    for (int di = tp_n_ - 1; di >= 0; --di) {
+                        DevCtx & d = devs_[(size_t) di];
+                        cudaSetDevice(d.runtime);
+                        run_moe_shexp_slice_tp_dev(di, layers_tp_[il][(size_t) di], d.ws, 0, c0, d.stream);
+                    }
+                    for (int di = tp_n_ - 1; di >= 1; --di) {   // (tpmx_experts: a card without experts of its own)
+                        DevCtx & d = devs_[(size_t) di];
+                        LayerGpu & l = layers_tp_[il][(size_t) di];
+                        if ((early >> di) & 1u) { continue; }
+                        cudaSetDevice(d.runtime);
+                        if (l.has_lead_experts) {
+                            launch_moe_experts_core(l.ffn_up_exps, l.ffn_down_exps, l.up_table_d, l.dn_table_d,
+                                                    d.ws, d.ws.latent, d.ws.router_ids, d.ws.router_wts, d.ws.routed,
+                                                    T, d.stream, (int) l.n_lead_tbl);
+                        } else {
+                            NCCK(cudaMemsetAsync(d.ws.routed, 0, (size_t) T * (size_t) L_ * sizeof(float), d.stream));
+                        }
+                        NCCK(cudaGetLastError());
+                    }
+                    {
+                        DevCtx & d0 = devs_[0];
+                        cudaSetDevice(d0.runtime);
+                        finish_helper_moe(layers_tp_[il][0], d0.ws, T, tpmx_slot, d0.stream, /*combine_add=*/false,
+                                          /*use_flag_sync=*/false, /*tp_partial=*/true, /*tp_late=*/false,
+                                          /*lead_early=*/(early & 1u) != 0);
+                    }
+                    const DmaArHandle h_rt = tp_ar_dma_begin<0>(
+                        1, tl4, 0, [&](int di) { return devs_[(size_t) di].ws.routed; }, null_f);
+                    for (int di = tp_n_ - 1; di >= 0; --di) {
+                        DevCtx & d = devs_[(size_t) di];
+                        cudaSetDevice(d.runtime);
+                        run_moe_shexp_slice_tp_dev(di, layers_tp_[il][(size_t) di], d.ws, c0, T - c0, d.stream);
+                    }
+                    tp_ar_dma_drive(h_rt);
+                    const DmaArHandle h_ff = tp_ar_dma_begin<0>(
+                        0, te4, 0, [&](int di) { return devs_[(size_t) di].ws.ffn_out; }, null_f);
+                    tp_ar_dma_finish<0>(
+                        h_rt, e4, [&](int di) { return devs_[(size_t) di].ws.routed; }, null_f, null_f, null_cf, null_cf);
+                    for (int di = 0; di < tp_n_; ++di) {
+                        DevCtx & d = devs_[(size_t) di];
+                        LayerGpu & l = layers_tp_[il][(size_t) di];
+                        Workspace & w = d.ws;
+                        cudaSetDevice(d.runtime);
+                        tpmx_routed_norm(di, l, w, T, -1, d.stream);
+                        launch_gemm(w, l.ffn_latent_up, w.routed_norm, (int) L_, w.routed_out, (int) E_, T, false, d.stream);
+                        NCCK(cudaGetLastError());
+                    }
+                    tp_ar_dma_drive(h_ff);
+                    tp_ar_dma_finish<0>(
+                        h_ff, e4, [&](int di) { return devs_[(size_t) di].ws.ffn_out; }, null_f, null_f, null_cf, null_cf);
+                    for (int di = 0; di < tp_n_; ++di) {
+                        DevCtx & d = devs_[(size_t) di];
+                        LayerGpu & l = layers_tp_[il][(size_t) di];
+                        Workspace & w = d.ws;
+                        cudaSetDevice(d.runtime);
+                        wide_write_add2_kernel<<<dim3((unsigned) grid_for(e4, 256), (unsigned) T, 1), 256, 0, d.stream>>>(
+                            w.streams, w.ffn_out, w.routed_out, l.hc_ffn_ret, l.hc_ffn_write, e4, (int) S_);
+                        NCCK(cudaGetLastError());
+                    }
+                    ++tpx_prompt_ar2_blocks_;
+                    continue;
+                }
                 if (tpmx_moe) {
                     // Whole experts: the slices of the shared expert, each card's own routed experts and the
                     // helper's sum (tpmx_experts), then the pair all-reduce over the cards' partials and, on every
