@@ -44013,6 +44013,13 @@ class cuda_backend final : public backend {
     // Round stats: a phase ends when every card's stream is idle.  All of a phase's launches are out before this - a
     // card's all-reduce kernel waits for the other cards' - and the first card is the current device after it.
     void tpmx_rs_sync(int ph) {
+        if (st_on_) {   // (MAYA_NC_DECODE_STAMPS: each card's stream stamps the phase's end, no sync)
+            for (int di = 0; di < tp_n_; ++di) {
+                cudaSetDevice(devs_[(size_t) di].runtime);
+                st_mark(di, kStPh0 + ph, devs_[(size_t) di].stream);
+            }
+            cudaSetDevice(devs_[0].runtime);
+        }
         if (!rs_on_) { return; }
         for (int di = 0; di < tp_n_; ++di) {
             cudaSetDevice(devs_[(size_t) di].runtime);
@@ -45364,7 +45371,7 @@ class cuda_backend final : public backend {
             ++sync_off;
         }
         // (tensor-parallel leads + helper, round stats on: every phase of every block ends with the cards idle)
-        const bool rs_tp = tp_mixed_ && rs_on_;
+        const bool rs_tp = tp_mixed_ && (rs_on_ || st_on_);   // (st_on_: the phase ends are stamped, not synced)
         if (rs_tp && il_lo == 0) { tpmx_rs_sync(RS_EMBED); }
 
         // 2. Run all trunk layers in parallel across all N devices using fused RS/AG or DMA AllReduce
