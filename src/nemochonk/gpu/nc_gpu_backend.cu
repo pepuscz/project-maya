@@ -29761,6 +29761,7 @@ class cuda_backend final : public backend {
         rs_t_ = now;
     }
     void rs_tick(int ph, cudaStream_t st) {
+        if (st_on_) { st_phase(ph, st); }   // (MAYA_NC_DECODE_STAMPS: the phase's end on this stream, no sync)
         if (!rs_on_) { return; }
         NCCK(cudaStreamSynchronize(st));
         rs_add(ph);
@@ -29774,7 +29775,8 @@ class cuda_backend final : public backend {
     // waits - the device with the least waiting sets the pace.  The clock: wall_clock64 on HIP (calibrated against
     // the host clock at the first stamped round), clock64 elsewhere.  Unset / 0: off
     enum { ST_BEGIN, ST_END, ST_AR0, ST_AR1, ST_HW0, ST_HW1, ST_RQ0, ST_RQ1 };
-    static constexpr int kStCap = 2048;
+    static constexpr int kStCap = 4096;
+    static constexpr int kStPh0 = 16;   // (a phase stamp's category: kStPh0 + the RS_ phase it ends)
     int      st_every_ = [] { const char * e = std::getenv("MAYA_NC_DECODE_STAMPS"); return e ? std::max(0, std::atoi(e)) : 0; }();
     bool     st_on_ = false;
     bool     st_init_ = false;
@@ -29785,6 +29787,14 @@ class cuda_backend final : public backend {
     std::vector<double> st_tpm_;   // ticks a millisecond
     std::vector<double> st_span_, st_ar_, st_hw_, st_rq_;
     std::vector<uint64_t> st_arn_;
+    std::vector<std::vector<double>> st_ph_;   // per device: milliseconds a phase (the stretch its stamp closes)
+    void st_phase(int ph, cudaStream_t s) {
+        int rt = -1;
+        if (cudaGetDevice(&rt) != cudaSuccess) { return; }
+        for (size_t di = 0; di < devs_.size(); ++di) {
+            if (devs_[di].runtime == rt && (int) di < tp_n_) { st_mark((int) di, kStPh0 + ph, s); return; }
+        }
+    }
     void st_mark(int di, int cat, cudaStream_t s) {
         if (!st_on_ || di < 0 || (size_t) di >= st_n_.size()) { return; }
         int & n = st_n_[(size_t) di];
@@ -29799,6 +29809,7 @@ class cuda_backend final : public backend {
         st_h_.assign(nd, nullptr); st_d_.assign(nd, nullptr); st_cat_.assign(nd, std::vector<uint8_t>(kStCap, 0));
         st_n_.assign(nd, 0); st_tpm_.assign(nd, 1.0e6);
         st_span_.assign(nd, 0.0); st_ar_.assign(nd, 0.0); st_hw_.assign(nd, 0.0); st_rq_.assign(nd, 0.0); st_arn_.assign(nd, 0);
+        st_ph_.assign(nd, std::vector<double>(kStPh0 + RS_N + 1, 0.0));
         for (size_t di = 0; di < nd; ++di) {
             cudaSetDevice(devs_[di].runtime);
             void * h = nullptr;
@@ -29863,6 +29874,10 @@ class cuda_backend final : public backend {
             const unsigned long long * v = st_h_[di];
             const auto & c = st_cat_[di];
             unsigned long long t0 = 0, t1 = 0, open[8] = {};
+            for (int i = 1; i < n; ++i) {   // (each stretch between two stamps, named by the stamp that closes it)
+                const int ci = c[(size_t) i];
+                if (v[i] > v[i - 1] && ci < kStPh0 + RS_N) { st_ph_[di][(size_t) ci] += (double) (v[i] - v[i - 1]) / st_tpm_[di]; }
+            }
             for (int i = 0; i < n; ++i) {
                 switch (c[(size_t) i]) {
                     case ST_BEGIN: t0 = v[i]; break;
@@ -29896,6 +29911,22 @@ class cuda_backend final : public backend {
         }
         std::fprintf(stderr, "maya-nemochonk: decode stamps: %llu rounds, %.2f rows a round: %s\n",
                      (unsigned long long) st_rounds_, (double) st_rows_ / r, line.c_str());
+        static const char * const pn[RS_N] = {"out", "embed", "read", "route", "ssd", "gdp", "sparse", "dense", "shexp",
+                                              "lead-up", "lead-down", "helper", "latent-up", "write", "hop", "head", "mtp",
+                                              "tally", "ar"};
+        static const char * const cn[8] = {"begin", "end", "pre-ar", "ar", "pre-hw", "hw", "pre-rq", "rq"};
+        for (int di = 0; di < tp_n_; ++di) {
+            std::string pl;
+            for (int ci = 0; ci < kStPh0 + RS_N; ++ci) {
+                const double ms = st_ph_[(size_t) di][(size_t) ci] / r;
+                if (ms < 0.005) { continue; }
+                const char * nm = ci < 8 ? cn[ci] : (ci >= kStPh0 ? pn[ci - kStPh0] : "?");
+                std::snprintf(buf, sizeof(buf), "%s%s %.2f", pl.empty() ? "" : " | ", nm, ms);
+                pl += buf;
+            }
+            std::fprintf(stderr, "maya-nemochonk: decode stamps: card %d stretches a round (ms, named by their closing stamp): %s\n",
+                         di, pl.c_str());
+        }
     }
     void rs_begin(int T, bool plain) {
         rs_on_ = rs_every_ > 0 && plain;
