@@ -26655,6 +26655,7 @@ class cuda_backend final : public backend {
             if (ar_buf_.one_stage) { std::fprintf(stderr, "nemochonk: MAYA_NC_AR_ONE: one-barrier decode all-reduces\n"); }
             if (ssd_ahead_whole_skip_) { std::fprintf(stderr, "nemochonk: MAYA_NC_SSD_AHEAD_WHOLE_SKIP: no NVMe guess in whole-block prefetch steps\n"); }
             if (ssd_late_defer_) { std::fprintf(stderr, "nemochonk: MAYA_NC_SSD_LATE_DEFER: the NVMe late check resolves when its request flag is up, not at its join\n"); }
+            if (ssd_ahead_depth_ >= 2) { std::fprintf(stderr, "nemochonk: MAYA_NC_SSD_AHEAD_DEPTH=%d: decode blocks also guess block l+%d's NVMe experts\n", ssd_ahead_depth_, ssd_ahead_depth_); }
             if (ssd_ahead_peer_) { std::fprintf(stderr, "nemochonk: MAYA_NC_SSD_AHEAD_PEER: the decode NVMe guess runs on the second card\n"); }
             if (ssd_ring_freq_w_ > 0) { std::fprintf(stderr, "nemochonk: MAYA_NC_SSD_RING_FREQ=%d: the NVMe ring evicts by last use + %d lookups a pick (up to 16)\n", ssd_ring_freq_w_, ssd_ring_freq_w_); }
             if (ssd_ahead_late_) { std::fprintf(stderr, "nemochonk: MAYA_NC_SSD_AHEAD_LATE: the NVMe guess follows the helper request\n"); }
@@ -29655,6 +29656,13 @@ class cuda_backend final : public backend {
         float *   wts_d1 = nullptr;
         int32_t * ids_h1 = nullptr;
         cudaEvent_t ev1 = nullptr;
+        // MAYA_NC_SSD_AHEAD_DEPTH: the deeper guess (block layer2, D blocks ahead), its own buffers
+        uint32_t  layer2 = UINT32_MAX;
+        int       T2 = 0;
+        size_t    cap2 = 0;
+        int32_t * ids_d2 = nullptr;
+        float *   wts_d2 = nullptr;
+        int32_t * ids_h2 = nullptr;
     };
     SsdAheadGuess ssd_ahead_guess_;
     // MAYA_NC_SSD_AHEAD_LATE=1 (opt-in, with MAYA_NC_SSD_AHEAD=1, the flag-exchange layout MAYA_NC_TP_FLAG_SYNC): the
@@ -29684,6 +29692,17 @@ class cuda_backend final : public backend {
     // ssd_ahead_post waits for.  The guess only steers page-cache advice: logits and ring contents are unchanged.
     // Unset / 0: on the first card
     bool ssd_ahead_peer_ = (env_flag("MAYA_NC_SSD_AHEAD_PEER") == 1);
+    // MAYA_NC_SSD_AHEAD_DEPTH=D (opt-in, 2..4, with MAYA_NC_SSD_AHEAD=1; decode rounds of at most 8 rows): besides the
+    // next block's guess, a decode block also guesses block l+D (that block's router and top-k on this block's
+    // shortcut) and the lookahead thread reads its NVMe experts into the page cache after the next block's.  A miss
+    // read takes ~3 ms from the USB4 drive while a block takes ~0.8 ms, so the next block's guess often lands late;
+    // the drive is mostly idle at decode.  The guess only steers page-cache advice: logits and ring contents are
+    // unchanged.  Unset / 0 / 1: the next block only
+    int ssd_ahead_depth_ = [] {
+        const char * v = std::getenv("MAYA_NC_SSD_AHEAD_DEPTH");
+        const int d = v != nullptr ? std::atoi(v) : 0;
+        return (d >= 2 && d <= 4) ? d : 0;
+    }();
     bool ssd_ahead_peer_block_ = false;   // (this block's guess went out on the second card)
     // MAYA_NC_SSD_AHEAD_WIDE=N (opt-in, 0..32, with MAYA_NC_SSD_AHEAD=1): the guess takes each row's k + N best experts
     // of the next block, not its k - a wider net for the picks the residual stream moves between blocks, read with the
@@ -37406,6 +37425,44 @@ class cuda_backend final : public backend {
         g.T = T;
         g.k = kg;
         g.from_peer = false;
+        g.layer2 = UINT32_MAX;
+        if (ssd_ahead_depth_ >= 2 && !pf && T <= 8) {   // (MAYA_NC_SSD_AHEAD_DEPTH: block l+D as well, same stream)
+            const uint32_t il2 = l.layer_idx + (uint32_t) ssd_ahead_depth_;
+            if (il2 < n_prim_layers() && il2 < n_layer_) {
+                LayerGpu & n2 = prim_layer(il2);
+                if (n2.ffn == ffn_kind::moe && n2.has_ssd && n2.di == l.di && n2.ffn_gate_inp.d != nullptr &&
+                    (n2.ffn_gate_inp.type == T_BF16 || n2.ffn_gate_inp.type == T_F32) &&
+                    n2.ffn_gate_inp.n_out == (int64_t) n_exp_) {
+                    const size_t n2_sel = (size_t) T * (size_t) k_;
+                    if (g.cap2 == 0) {
+                        const size_t cap = (size_t) std::max<int>(batch_max_, T) * (size_t) k_;
+                        NCCK(cudaMalloc(reinterpret_cast<void **>(&g.ids_d2), cap * sizeof(int32_t)));
+                        NCCK(cudaMalloc(reinterpret_cast<void **>(&g.wts_d2), cap * sizeof(float)));
+                        NCCK(cudaHostAlloc(reinterpret_cast<void **>(&g.ids_h2), cap * sizeof(int32_t),
+                                           cudaHostAllocPortable));
+                        host_pinned_allocs_.push_back(g.ids_h2);
+                        g.cap2 = cap;
+                    }
+                    if (g.cap2 >= n2_sel) {
+                        launch_gemm(w, n2.ffn_gate_inp, w.shortcut, (int) E_, w.router_logits, (int) n_exp_, T,
+                                    has_prepped_bf16(w, w.shortcut, T, (int) E_), st);
+                        if (n_exp_ <= 512) {
+                            router_topk_256_kernel<<<T, 256, 0, st>>>(w.router_logits, n2.router_bias_d, (int) n_exp_,
+                                                                      (int) k_, m_.hp.router_bias_space == "logit" ? 1 : 0,
+                                                                      m_.hp.expert_weights_scale, g.ids_d2, g.wts_d2);
+                        } else {
+                            router_topk_kernel<32><<<T, 32, 0, st>>>(w.router_logits, n2.router_bias_d, (int) n_exp_,
+                                                                     (int) k_, m_.hp.router_bias_space == "logit" ? 1 : 0,
+                                                                     m_.hp.expert_weights_scale, g.ids_d2, g.wts_d2);
+                        }
+                        NCCK(cudaGetLastError());
+                        NCCK(cudaMemcpyAsync(g.ids_h2, g.ids_d2, n2_sel * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+                        g.layer2 = il2;
+                        g.T2 = T;
+                    }
+                }
+            }
+        }
     }
 
     // MAYA_NC_SSD_AHEAD_PEER: the guess for the block after lv's on the second card (its stream, its copy of the next
@@ -37538,6 +37595,25 @@ class cuda_backend final : public backend {
         } else {
             for (uint32_t e = 0; e < n_exp_; ++e) { add((int32_t) e); }
         }
+        // MAYA_NC_SSD_AHEAD_DEPTH: block l+D's guess after the next block's (same post, so the thread keeps both); no
+        // marks - the next block's own post for that block counts it.  Its copy is covered by the same flag / event
+        SsdAheadGuess & g2 = ssd_ahead_guess_;
+        if (guess && !g2.from_peer && g2.layer2 != UINT32_MAX &&
+            g2.layer2 == cur.layer_idx + (uint32_t) ssd_ahead_depth_ && g2.T2 == T) {
+            LayerGpu & n2 = prim_layer(g2.layer2);
+            for (size_t i = 0; i < (size_t) T * (size_t) k_; ++i) {
+                const int32_t eid = g2.ids_h2[i];
+                if (eid < 0 || (uint32_t) eid >= n_exp_) { continue; }
+                if (n2.exp_tier[(size_t) eid] != 2 || n2.ssd_slot[(size_t) eid] >= 0) { continue; }
+                if (n2.up_df != nullptr) {
+                    rs.push_back({n2.up_df, n2.up_file_off + (uint64_t) eid * n2.up_stride, (uint64_t) n2.up_stride});
+                }
+                if (n2.dn_df != nullptr) {
+                    rs.push_back({n2.dn_df, n2.dn_file_off + (uint64_t) eid * n2.dn_stride, (uint64_t) n2.dn_stride});
+                }
+            }
+        }
+        g2.layer2 = UINT32_MAX;
         ssd_ahead_rd_.post(std::move(rs));
     }
 
