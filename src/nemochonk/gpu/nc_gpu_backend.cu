@@ -26603,6 +26603,7 @@ class cuda_backend final : public backend {
             ar_buf_.one_stage = (env_flag("MAYA_NC_AR_ONE") == 1) ? 1 : 0;
             if (ar_buf_.one_stage) { std::fprintf(stderr, "nemochonk: MAYA_NC_AR_ONE: one-barrier decode all-reduces\n"); }
             if (ssd_ahead_whole_skip_) { std::fprintf(stderr, "nemochonk: MAYA_NC_SSD_AHEAD_WHOLE_SKIP: no NVMe guess in whole-block prefetch steps\n"); }
+            if (ssd_late_defer_) { std::fprintf(stderr, "nemochonk: MAYA_NC_SSD_LATE_DEFER: the NVMe late check resolves when its request flag is up, not at its join\n"); }
             if (ssd_ahead_late_) { std::fprintf(stderr, "nemochonk: MAYA_NC_SSD_AHEAD_LATE: the NVMe guess follows the helper request\n"); }
             if (f32_rows_wg_ != 8) { std::fprintf(stderr, "nemochonk: MAYA_NC_F32_ROWS_WG: %d rows a workgroup\n", f32_rows_wg_); }
             const int ar_thr = std::min<int>(12, std::max<int>(1, opt.n_threads > 0 ? opt.n_threads : nc::physical_core_count()));
@@ -29548,6 +29549,14 @@ class cuda_backend final : public backend {
     };
     SsdLate ssd_late_;
     bool ssd_late_on_ = [] { const char * v = std::getenv("MAYA_NC_SSD_LATE"); return v != nullptr && std::atoi(v) == 1; }();
+    // MAYA_NC_SSD_LATE_DEFER=1 (opt-in, with the flag exchange): a round's NVMe late check no longer blocks the issue
+    // thread at its own block's join (finish_helper_moe).  The join waits for the done flag in a kernel anyway, so the
+    // host queues the join, the all-reduce and the next block's mixer first, and resolves the check as soon as the
+    // request flag is up - polled before every all-reduce launch (ssd_late_poll) - or at the latest where it did
+    // before for an open check: the next block's dispatch, the end of the blocks, a round-stats sync.  The same
+    // check, the same helper launches in the same order: only when the host does it moves.  Unset / 0: as before
+    bool ssd_late_defer_ = [] { const char * v = std::getenv("MAYA_NC_SSD_LATE_DEFER"); return v != nullptr && std::atoi(v) == 1; }();
+    uint64_t ssd_late_polled_ = 0;   // (checks resolved by a poll, not a blocking point)
     uint64_t ssd_late_blocks_ = 0, ssd_late_slow_ = 0;
     uint64_t ssd_late_all_ = 0;   // (the late checks since the start: MAYA_NC_HOST_CALLS counts them a window)
     // MAYA_NC_SSD_CACHED=1 (opt-in): the NVMe tier's reads into the ring through the page cache
@@ -30850,8 +30859,9 @@ class cuda_backend final : public backend {
                          (double) tiers::DirectFile::direct_bytes().exchange(0) / 1048576.0,
                          (double) tiers::DirectFile::bounce_bytes().exchange(0) / 1048576.0);
             if (ssd_late_on_) {   // MAYA_NC_SSD_LATE=1: the blocks checked late, and those that had to read
-                std::fprintf(stderr, "maya-nemochonk: tier stats: late NVMe check: %llu blocks, %llu with a read\n",
-                             (unsigned long long) ssd_late_blocks_, (unsigned long long) ssd_late_slow_);
+                std::fprintf(stderr, "maya-nemochonk: tier stats: late NVMe check: %llu blocks, %llu with a read, %llu by a poll\n",
+                             (unsigned long long) ssd_late_blocks_, (unsigned long long) ssd_late_slow_,
+                             (unsigned long long) ssd_late_polled_);
             } else if (tp_mixed_ && any_ssd_) {   // (the layout's NVMe blocks all took the early check)
                 std::fprintf(stderr, "maya-nemochonk: tier stats: late NVMe check: off (MAYA_NC_SSD_LATE unset)\n");
             }
@@ -36885,6 +36895,16 @@ class cuda_backend final : public backend {
     // The sum is the one the early check's single pass makes, over the same rows in the same order.  The done event
     // is recorded again; finish_helper_moe queues its wait for it after this call.
     // `cur` is the device that is current at the call; it is current again after it.
+    // (MAYA_NC_SSD_LATE_DEFER: the open check if its request flag is up; nothing if not.  cur_di: the current device)
+    void ssd_late_poll(int cur_di) {
+        SsdLate & p = ssd_late_;
+        if (!ssd_late_defer_ || !p.active || p.tpf_idx < 0 || h_tpf_ == nullptr) { return; }
+        const volatile uint32_t * wq = h_tpf_ + (size_t) (2 * p.tpf_idx);
+        if ((int32_t) (*wq - p.tpf_val) < 0) { return; }
+        ++ssd_late_polled_;
+        resolve_ssd_late(devs_[(size_t) cur_di]);
+    }
+
     void resolve_ssd_late(DevCtx & cur) {
         SsdLate & p = ssd_late_;
         if (!p.active) { return; }
@@ -38032,7 +38052,9 @@ class cuda_backend final : public backend {
             complete_ssd_split();
             rs_tick(RS_SSD, st);
         }
-        if (ssd_late_.active) {    // the block's late NVMe check, before the helper's sum is waited for below
+        if (ssd_late_.active && !(ssd_late_defer_ && use_flag_sync && ssd_late_.tpf_idx >= 0)) {
+            // the block's late NVMe check, before the helper's sum is waited for below (MAYA_NC_SSD_LATE_DEFER with
+            // the flag exchange: later - the join below waits for the done flag in a kernel)
             resolve_ssd_late(lead);
             rs_tick(RS_SSD, st);
         }
@@ -43392,6 +43414,7 @@ class cuda_backend final : public backend {
     void launch_tp_ar_kernel(int di, Workspace & w, uint32_t sync_off, float * x1, int n1_f4, float * x2, int n2_f4,
                              float * dst, const float * ret, const float * wfac, int n_embd4, int n_streams,
                              cudaStream_t st) {
+        ssd_late_poll(di);   // (MAYA_NC_SSD_LATE_DEFER)
         const int n4 = (MODE == 2) ? (n1_f4 + n2_f4) : n1_f4;
         if (tp_n_ == 1) {   // (MAYA_NC_TP_MIXED, one lead card: no exchange - tp_ar_one_kernel, F16 as ar_f16_)
             if (ar_f16_ || MODE == 1 || MODE == 3) {
@@ -44039,6 +44062,7 @@ class cuda_backend final : public backend {
             cudaSetDevice(devs_[0].runtime);
         }
         if (!rs_on_) { return; }
+        if (ssd_late_.active && ssd_late_defer_) { resolve_ssd_late(devs_[0]); }   // (nothing waits on the host here)
         for (int di = 0; di < tp_n_; ++di) {
             cudaSetDevice(devs_[(size_t) di].runtime);
             NCCK(cudaStreamSynchronize(devs_[(size_t) di].stream));
@@ -46086,6 +46110,13 @@ class cuda_backend final : public backend {
         }
         if (std::min<uint32_t>(il_hi, n_layer_) > il_lo) {   // (MAYA_NC_DECODE_NOSYNC: the last block)
             ns_check_launches(std::min<uint32_t>(il_hi, n_layer_) - 1u);
+        }
+        if (ssd_late_.active && ssd_late_defer_) {   // (MAYA_NC_SSD_LATE_DEFER: no check stays open past the blocks)
+            int cur_rt = 0;
+            cudaGetDevice(&cur_rt);
+            DevCtx * cur = &devs_[0];
+            for (auto & dd : devs_) { if (dd.runtime == cur_rt) { cur = &dd; break; } }
+            resolve_ssd_late(*cur);
         }
 
         // 3. Head norm + MTP hidden save + sharded output_
