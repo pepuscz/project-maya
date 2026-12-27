@@ -15882,6 +15882,16 @@ __global__ void mixed_signal_flag_kernel(volatile uint32_t * __restrict__ flag,
 // host-mapped memory.  Each exchange slot has a request word and a done word; a flag carries the slot's own count of
 // exchanges, passed by value (no step sequence word: a block may be exchanged any number of times between two host
 // syncs, and the host never writes a word a kernel may be reading).  A wait ends when the word reached the count.
+// MAYA_NC_DECODE_STAMPS: the device's clock when its stream reaches this launch, into host-mapped memory
+__global__ void nc_stamp_kernel(unsigned long long * __restrict__ p) {
+#if defined(MAYA_USE_HIP)
+    *p = (unsigned long long) wall_clock64();
+#else
+    *p = (unsigned long long) clock64();
+#endif
+    __threadfence_system();
+}
+
 __global__ void tpf_wait_kernel(const uint32_t * __restrict__ flag, uint32_t val) {
     if (threadIdx.x == 0u) {
         nc_wait_flag(flag, val);
@@ -29755,6 +29765,138 @@ class cuda_backend final : public backend {
         NCCK(cudaStreamSynchronize(st));
         rs_add(ph);
     }
+    // MAYA_NC_DECODE_STAMPS=N (opt-in, a diagnostic): every N-th decode round of the tensor-parallel leads + helper
+    // layout (at most 8 rows) records, without any sync, each device's clock where its stream reaches a few points:
+    // the round's start and end, before and after every all-reduce (the card's wait for its peers is inside it),
+    // before and after the norm that waits for the helper's done flag, and on the helper before and after its wait
+    // for each block's request.  One stamp is a one-thread launch on the stream; nothing waits on it.  Every 64
+    // stamped rounds one stderr line gives, per device, the mean round span and the milliseconds spent in those
+    // waits - the device with the least waiting sets the pace.  The clock: wall_clock64 on HIP (calibrated against
+    // the host clock at the first stamped round), clock64 elsewhere.  Unset / 0: off
+    enum { ST_BEGIN, ST_END, ST_AR0, ST_AR1, ST_HW0, ST_HW1, ST_RQ0, ST_RQ1 };
+    static constexpr int kStCap = 2048;
+    int      st_every_ = [] { const char * e = std::getenv("MAYA_NC_DECODE_STAMPS"); return e ? std::max(0, std::atoi(e)) : 0; }();
+    bool     st_on_ = false;
+    bool     st_init_ = false;
+    uint64_t st_decode_rounds_ = 0, st_rounds_ = 0, st_rows_ = 0;
+    std::vector<unsigned long long *> st_h_, st_d_;
+    std::vector<std::vector<uint8_t>> st_cat_;
+    std::vector<int>    st_n_;
+    std::vector<double> st_tpm_;   // ticks a millisecond
+    std::vector<double> st_span_, st_ar_, st_hw_, st_rq_;
+    std::vector<uint64_t> st_arn_;
+    void st_mark(int di, int cat, cudaStream_t s) {
+        if (!st_on_ || di < 0 || (size_t) di >= st_n_.size()) { return; }
+        int & n = st_n_[(size_t) di];
+        if (n >= kStCap) { return; }
+        st_cat_[(size_t) di][(size_t) n] = (uint8_t) cat;
+        nc_stamp_kernel<<<1, 1, 0, s>>>(st_d_[(size_t) di] + n);
+        ++n;
+    }
+    void st_setup() {
+        st_init_ = true;
+        const size_t nd = devs_.size();
+        st_h_.assign(nd, nullptr); st_d_.assign(nd, nullptr); st_cat_.assign(nd, std::vector<uint8_t>(kStCap, 0));
+        st_n_.assign(nd, 0); st_tpm_.assign(nd, 1.0e6);
+        st_span_.assign(nd, 0.0); st_ar_.assign(nd, 0.0); st_hw_.assign(nd, 0.0); st_rq_.assign(nd, 0.0); st_arn_.assign(nd, 0);
+        for (size_t di = 0; di < nd; ++di) {
+            cudaSetDevice(devs_[di].runtime);
+            void * h = nullptr;
+            if (cudaHostAlloc(&h, kStCap * sizeof(unsigned long long), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+                st_every_ = 0; return;
+            }
+            host_pinned_allocs_.push_back(h);
+            st_h_[di] = static_cast<unsigned long long *>(h);
+            void * dp = nullptr;
+            if (cudaHostGetDevicePointer(&dp, h, 0) != cudaSuccess) { st_every_ = 0; return; }
+            st_d_[di] = static_cast<unsigned long long *>(dp);
+            // (the clock's rate: two stamps 20 ms apart on the host clock)
+            NCCK(cudaStreamSynchronize(devs_[di].stream));
+            const auto h0 = std::chrono::steady_clock::now();
+            nc_stamp_kernel<<<1, 1, 0, devs_[di].stream>>>(st_d_[di]);
+            NCCK(cudaStreamSynchronize(devs_[di].stream));
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            const auto h1 = std::chrono::steady_clock::now();
+            nc_stamp_kernel<<<1, 1, 0, devs_[di].stream>>>(st_d_[di] + 1);
+            NCCK(cudaStreamSynchronize(devs_[di].stream));
+            const double ms = std::chrono::duration<double, std::milli>(h1 - h0).count();
+            const double dt = (double) (st_h_[di][1] - st_h_[di][0]);
+            if (ms > 0.0 && dt > 0.0) { st_tpm_[di] = dt / ms; }
+        }
+        cudaSetDevice(devs_[0].runtime);
+        std::fprintf(stderr, "maya-nemochonk: decode stamps: every %d decode rounds\n", st_every_);
+    }
+    void st_begin(int T) {
+        st_on_ = false;
+        if (st_every_ <= 0 || T > 8 || !tp_mixed_ || helper_di_ < 0) { return; }
+        if ((st_decode_rounds_++ % (uint64_t) st_every_) != 0) { return; }
+        if (!st_init_) { st_setup(); if (st_every_ <= 0) { return; } }
+        for (int & n : st_n_) { n = 0; }
+        st_on_ = true;
+        for (int di = 0; di < tp_n_; ++di) {
+            cudaSetDevice(devs_[(size_t) di].runtime);
+            st_mark(di, ST_BEGIN, devs_[(size_t) di].stream);
+        }
+        cudaSetDevice(devs_[(size_t) helper_di_].runtime);
+        st_mark(helper_di_, ST_BEGIN, devs_[(size_t) helper_di_].stream);
+        cudaSetDevice(devs_[0].runtime);
+    }
+    // (after the round's launches, before the host's syncs of the cards: the end stamps, then the helper's sync)
+    void st_end_marks() {
+        if (!st_on_) { return; }
+        for (int di = 0; di < tp_n_; ++di) {
+            cudaSetDevice(devs_[(size_t) di].runtime);
+            st_mark(di, ST_END, devs_[(size_t) di].stream);
+        }
+        cudaSetDevice(devs_[(size_t) helper_di_].runtime);
+        st_mark(helper_di_, ST_END, devs_[(size_t) helper_di_].stream);
+        NCCK(cudaStreamSynchronize(devs_[(size_t) helper_di_].stream));
+        cudaSetDevice(devs_[0].runtime);
+    }
+    // (every stream synced: read the stamps)
+    void st_finish(int T) {
+        if (!st_on_) { return; }
+        st_on_ = false;
+        for (size_t di = 0; di < st_n_.size(); ++di) {
+            const int n = st_n_[di];
+            if (n < 2) { continue; }
+            const unsigned long long * v = st_h_[di];
+            const auto & c = st_cat_[di];
+            unsigned long long t0 = 0, t1 = 0, open[8] = {};
+            for (int i = 0; i < n; ++i) {
+                switch (c[(size_t) i]) {
+                    case ST_BEGIN: t0 = v[i]; break;
+                    case ST_END: t1 = v[i]; break;
+                    case ST_AR0: case ST_HW0: case ST_RQ0: open[c[(size_t) i]] = v[i]; break;
+                    case ST_AR1: if (open[ST_AR0]) { st_ar_[di] += (double) (v[i] - open[ST_AR0]) / st_tpm_[di]; ++st_arn_[di]; open[ST_AR0] = 0; } break;
+                    case ST_HW1: if (open[ST_HW0]) { st_hw_[di] += (double) (v[i] - open[ST_HW0]) / st_tpm_[di]; open[ST_HW0] = 0; } break;
+                    case ST_RQ1: if (open[ST_RQ0]) { st_rq_[di] += (double) (v[i] - open[ST_RQ0]) / st_tpm_[di]; open[ST_RQ0] = 0; } break;
+                    default: break;
+                }
+            }
+            if (t1 > t0 && t0 != 0) { st_span_[di] += (double) (t1 - t0) / st_tpm_[di]; }
+        }
+        ++st_rounds_;
+        st_rows_ += (uint64_t) T;
+        if (st_rounds_ % 64 != 0) { return; }
+        const double r = (double) st_rounds_;
+        std::string line;
+        char buf[200];
+        for (int di = 0; di < (int) st_n_.size(); ++di) {
+            if (di >= tp_n_ && di != helper_di_) { continue; }
+            if (di == helper_di_) {
+                std::snprintf(buf, sizeof(buf), "%shelper span %.2f ms, waits for requests %.2f", line.empty() ? "" : "; ",
+                              st_span_[(size_t) di] / r, st_rq_[(size_t) di] / r);
+            } else {
+                std::snprintf(buf, sizeof(buf), "%scard %d span %.2f ms, all-reduces %.2f (%.1f a round), helper waits %.2f",
+                              line.empty() ? "" : "; ", di, st_span_[(size_t) di] / r, st_ar_[(size_t) di] / r,
+                              (double) st_arn_[(size_t) di] / r, st_hw_[(size_t) di] / r);
+            }
+            line += buf;
+        }
+        std::fprintf(stderr, "maya-nemochonk: decode stamps: %llu rounds, %.2f rows a round: %s\n",
+                     (unsigned long long) st_rounds_, (double) st_rows_ / r, line.c_str());
+    }
     void rs_begin(int T, bool plain) {
         rs_on_ = rs_every_ > 0 && plain;
         if (rs_on_ && !rs_file_.empty()) {
@@ -37760,8 +37902,10 @@ class cuda_backend final : public backend {
         const float *   h_lat_d = reinterpret_cast<const float *>(ex.d_helper_req);
         const int32_t * h_ids_d = reinterpret_cast<const int32_t *>(ex.d_helper_req + n_lat);
         const float *   h_wts_d = reinterpret_cast<const float *>(ex.d_helper_req + n_lat + n_kw);
+        st_mark(helper_di_, ST_RQ0, helper.stream);   // (MAYA_NC_DECODE_STAMPS)
         tpf_wait_kernel<<<1, 1, 0, helper.stream>>>(tpf_word(-1, idx, false), val);
         NCCK(cudaGetLastError());
+        st_mark(helper_di_, ST_RQ1, helper.stream);
         launch_moe_experts_core(l.ffn_up_exps, l.ffn_down_exps, l.helper_up_table_d, l.helper_dn_table_d,
                                 hw, h_lat_d, h_ids_d, h_wts_d, ex.d_helper_out, T, helper.stream,
                                 (int) (l.n_helper_tbl > 0 ? l.n_helper_tbl : l.n_helper_exp), nullptr);
@@ -43215,8 +43359,10 @@ class cuda_backend final : public backend {
             return;
         }
 #endif
+        st_mark(di, ST_AR0, st);   // (MAYA_NC_DECODE_STAMPS: the wait for the peers is inside the exchange)
         tp_ar_rs_kernel<MODE><<<ar_blocks_for(n4), 256, 0, st>>>(
             ar_buf_, di, w.d_seq, sync_off, x1, n1_f4, x2, n2_f4, dst, ret, wfac, n_embd4, n_streams);
+        st_mark(di, ST_AR1, st);
     }
 
     void run_gdp_tp_dev(int di, LayerGpu & l, SeqGpu & seq, Workspace & w, int T, bool save_vw, cudaStream_t st) {
@@ -44239,18 +44385,22 @@ class cuda_backend final : public backend {
         if (tpf_live(ex_idx) && ncpf_on_ && !l.is_mtp && di < kMaxTpDevs && ncpf_w_[di] != nullptr &&
             (size_t) l.layer_idx < ncpf_sets_.size() && ncpf_sets_[(size_t) l.layer_idx][(size_t) di].nr > 0) {
             // (MAYA_NC_ATTN_PF: the same rows, and the next block's dense weights read while the card waits)
+            st_mark(di, ST_HW0, st);   // (MAYA_NC_DECODE_STAMPS)
             tpf_rmsnorm_add_wait_pf_kernel<<<T + ncpf_blocks_[di], 256, 0, st>>>(
                 w.routed, ex.d_tp_out[di], l.ffn_routed_norm, w.routed_norm, (int) L_, rms_eps_,
                 tpf_word(di, ex_idx, true), tpf_val_[(size_t) ex_idx], ncpf_sets_[(size_t) l.layer_idx][(size_t) di],
                 ncpf_w_[di], T);
             NCCK(cudaGetLastError());
+            st_mark(di, ST_HW1, st);
             return;
         }
         if (tpf_live(ex_idx)) {   // MAYA_NC_TP_FLAG_SYNC: the wait for the done flag inside the norm's launch
+            st_mark(di, ST_HW0, st);   // (MAYA_NC_DECODE_STAMPS)
             tpf_rmsnorm_add_wait_kernel<<<T, 256, 0, st>>>(w.routed, ex.d_tp_out[di], l.ffn_routed_norm,
                                                            w.routed_norm, (int) L_, rms_eps_,
                                                            tpf_word(di, ex_idx, true), tpf_val_[(size_t) ex_idx]);
             NCCK(cudaGetLastError());
+            st_mark(di, ST_HW1, st);
             return;
         }
 #endif
@@ -46404,6 +46554,7 @@ class cuda_backend final : public backend {
         }
         if (!ran_graph) {
             if (tp_mixed_ && !head_only) { rs_begin(T, !ablate); }   // (MAYA_NC_ROUND_STATS: this round's phases are timed)
+            if (tp_mixed_ && !head_only) { st_begin(T); }            // (MAYA_NC_DECODE_STAMPS)
             const nc_hc::CacheScope hc_scope(tp_mixed_ && T <= 8);   // (MAYA_NC_SETDEV_CACHE)
             const NsRound ns_scope(*this, tp_mixed_ && T <= 8);       // (MAYA_NC_DECODE_NOSYNC)
             const uint32_t seq_base = ar_seq_base_ + 1u;
@@ -46416,10 +46567,12 @@ class cuda_backend final : public backend {
                                                            use_sel != 0, /*use_d_pos0=*/false,
                                                            do_ablate, capturing, cap_mode, head_only ? n_layer_ : 0u);
             ar_seq_base_ += std::max<uint32_t>(1u, used);
+            st_end_marks();   // (MAYA_NC_DECODE_STAMPS)
             for (int di = 0; di < tp_n_; ++di) {
                 cudaSetDevice(devs_[(size_t) di].runtime);
                 NCCK(cudaStreamSynchronize(devs_[(size_t) di].stream));
             }
+            st_finish(T);
             if (tp_mixed_) {
                 // every card is idle: the blocks' routed ids are in the exchange slots - the tier tally, the profile
                 if (rs_on_) { rs_add(RS_HEAD); }
