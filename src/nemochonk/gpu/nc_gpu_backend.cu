@@ -26604,6 +26604,7 @@ class cuda_backend final : public backend {
             if (ar_buf_.one_stage) { std::fprintf(stderr, "nemochonk: MAYA_NC_AR_ONE: one-barrier decode all-reduces\n"); }
             if (ssd_ahead_whole_skip_) { std::fprintf(stderr, "nemochonk: MAYA_NC_SSD_AHEAD_WHOLE_SKIP: no NVMe guess in whole-block prefetch steps\n"); }
             if (ssd_late_defer_) { std::fprintf(stderr, "nemochonk: MAYA_NC_SSD_LATE_DEFER: the NVMe late check resolves when its request flag is up, not at its join\n"); }
+            if (ssd_ring_freq_w_ > 0) { std::fprintf(stderr, "nemochonk: MAYA_NC_SSD_RING_FREQ=%d: the NVMe ring evicts by last use + %d lookups a pick (up to 16)\n", ssd_ring_freq_w_, ssd_ring_freq_w_); }
             if (ssd_ahead_late_) { std::fprintf(stderr, "nemochonk: MAYA_NC_SSD_AHEAD_LATE: the NVMe guess follows the helper request\n"); }
             if (f32_rows_wg_ != 8) { std::fprintf(stderr, "nemochonk: MAYA_NC_F32_ROWS_WG: %d rows a workgroup\n", f32_rows_wg_); }
             const int ar_thr = std::min<int>(12, std::max<int>(1, opt.n_threads > 0 ? opt.n_threads : nc::physical_core_count()));
@@ -29557,6 +29558,14 @@ class cuda_backend final : public backend {
     // check, the same helper launches in the same order: only when the host does it moves.  Unset / 0: as before
     bool ssd_late_defer_ = [] { const char * v = std::getenv("MAYA_NC_SSD_LATE_DEFER"); return v != nullptr && std::atoi(v) == 1; }();
     uint64_t ssd_late_polled_ = 0;   // (checks resolved by a poll, not a blocking point)
+    // MAYA_NC_SSD_RING_FREQ=W (opt-in, 1..4096): the NVMe ring evicts by recency and use count instead of recency
+    // alone.  Every pick of an NVMe-tier expert counts (hit or miss, up to 16); a slot's age is its last use in
+    // lookups (one a block's check, ~36 a decode round of Mistral 5 Flash) and the victim is the slot with the lowest
+    // last use + W x count, so an expert picked often outlives one picked once by W lookups a pick.  Only which slot
+    // is given up changes: what is read and computed for a block is the same, so the logits are bit-identical.
+    // Unset / 0: least recently used, as before
+    int ssd_ring_freq_w_ = [] { const char * v = std::getenv("MAYA_NC_SSD_RING_FREQ"); const int w = v ? std::atoi(v) : 0; return (w >= 1 && w <= 4096) ? w : 0; }();
+    std::vector<uint8_t> ssd_ring_freq_;   // (layer x expert: the pick count, saturating at 16)
     uint64_t ssd_late_blocks_ = 0, ssd_late_slow_ = 0;
     uint64_t ssd_late_all_ = 0;   // (the late checks since the start: MAYA_NC_HOST_CALLS counts them a window)
     // MAYA_NC_SSD_CACHED=1 (opt-in): the NVMe tier's reads into the ring through the page cache
@@ -37085,9 +37094,16 @@ class cuda_backend final : public backend {
             }
         }
         ++d.ssd_calls;
+        if (ssd_ring_freq_w_ > 0 && ssd_ring_freq_.empty()) {
+            ssd_ring_freq_.assign((size_t) (n_layer_ + 1) * (size_t) n_exp_, 0);
+        }
         for (int i = 0; i < n_sel; ++i) {
             const int32_t eid = ids[i];
             if (eid < 0 || (uint32_t) eid >= n_exp_ || l.exp_tier[(size_t) eid] != 2) { continue; }
+            if (ssd_ring_freq_w_ > 0 && l.layer_idx <= n_layer_) {   // (MAYA_NC_SSD_RING_FREQ: one count a pick)
+                uint8_t & fc = ssd_ring_freq_[(size_t) l.layer_idx * (size_t) n_exp_ + (size_t) eid];
+                if (fc < 16) { ++fc; }
+            }
             const int32_t sl = l.ssd_slot[(size_t) eid];
             if (sl >= 0 && d.ssd_slot_used[(size_t) sl] == d.ssd_calls) { continue; }
             ++ssd_lookups_;
@@ -37125,15 +37141,23 @@ class cuda_backend final : public backend {
                 if (mk != 0) { mk = 0; ++ssd_ahead_used_; }
             }
         }
+        const bool by_freq = ssd_ring_freq_w_ > 0 && !ssd_ring_freq_.empty();
         for (int32_t eid : miss) {
             int best = -1;
             uint64_t best_used = UINT64_MAX;
             for (int s = 0; s < d.ssd_ring_slots; ++s) {
-                if (d.ssd_slot_owner[(size_t) s] < 0) { best = s; break; }
-                if (d.ssd_slot_used[(size_t) s] < d.ssd_calls && d.ssd_slot_used[(size_t) s] < best_used &&
+                const int64_t own = d.ssd_slot_owner[(size_t) s];
+                if (own < 0) { best = s; break; }
+                // (MAYA_NC_SSD_RING_FREQ: the key adds W lookups a counted pick of the slot's expert)
+                uint64_t key = d.ssd_slot_used[(size_t) s];
+                if (by_freq) {
+                    const size_t fi = (size_t) (own >> 20) * (size_t) n_exp_ + (size_t) (own & 0xfffff);
+                    if (fi < ssd_ring_freq_.size()) { key += (uint64_t) ssd_ring_freq_w_ * (uint64_t) ssd_ring_freq_[fi]; }
+                }
+                if (d.ssd_slot_used[(size_t) s] < d.ssd_calls && key < best_used &&
                     !ssd_pf_busy(s)) {   // (MAYA_NC_SSD_PREFETCH: a slot the reader fills is not given up)
                     best = s;
-                    best_used = d.ssd_slot_used[(size_t) s];
+                    best_used = key;
                 }
             }
             if (best < 0) {
