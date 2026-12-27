@@ -29788,6 +29788,11 @@ class cuda_backend final : public backend {
     std::vector<double> st_span_, st_ar_, st_hw_, st_rq_;
     std::vector<uint64_t> st_arn_;
     std::vector<std::vector<double>> st_ph_;   // per device: milliseconds a phase (the stretch its stamp closes)
+    // (host side, the stamped rounds: the issue thread's wall time from the round's first launch to its end stamps,
+    //  the part of it spent in resolve_ssd_late, the part of that spent waiting for the request flag, the checks)
+    std::chrono::steady_clock::time_point st_h0_;
+    double   st_h_issue_ = 0.0, st_h_resolve_ = 0.0, st_h_wait_ = 0.0;
+    uint64_t st_h_checks_ = 0, st_h_miss_ = 0;
     void st_phase(int ph, cudaStream_t s) {
         int rt = -1;
         if (cudaGetDevice(&rt) != cudaSuccess) { return; }
@@ -29844,6 +29849,7 @@ class cuda_backend final : public backend {
         if (!st_init_) { st_setup(); if (st_every_ <= 0) { return; } }
         for (int & n : st_n_) { n = 0; }
         st_on_ = true;
+        st_h0_ = std::chrono::steady_clock::now();
         for (int di = 0; di < tp_n_; ++di) {
             cudaSetDevice(devs_[(size_t) di].runtime);
             st_mark(di, ST_BEGIN, devs_[(size_t) di].stream);
@@ -29855,6 +29861,7 @@ class cuda_backend final : public backend {
     // (after the round's launches, before the host's syncs of the cards: the end stamps, then the helper's sync)
     void st_end_marks() {
         if (!st_on_) { return; }
+        st_h_issue_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - st_h0_).count();
         for (int di = 0; di < tp_n_; ++di) {
             cudaSetDevice(devs_[(size_t) di].runtime);
             st_mark(di, ST_END, devs_[(size_t) di].stream);
@@ -29911,6 +29918,9 @@ class cuda_backend final : public backend {
         }
         std::fprintf(stderr, "maya-nemochonk: decode stamps: %llu rounds, %.2f rows a round: %s\n",
                      (unsigned long long) st_rounds_, (double) st_rows_ / r, line.c_str());
+        std::fprintf(stderr, "maya-nemochonk: decode stamps: host a round: issue %.2f ms, of which in the NVMe late checks %.2f "
+                             "(waiting for the request flag %.2f); %.1f checks, %.2f with a miss\n",
+                     st_h_issue_ / r, st_h_resolve_ / r, st_h_wait_ / r, (double) st_h_checks_ / r, (double) st_h_miss_ / r);
         static const char * const pn[RS_N] = {"out", "embed", "read", "route", "ssd", "gdp", "sparse", "dense", "shexp",
                                               "lead-up", "lead-down", "helper", "latent-up", "write", "hop", "head", "mtp",
                                               "tally", "ar"};
@@ -36886,8 +36896,11 @@ class cuda_backend final : public backend {
         const uint32_t ns_val = p.ns_val;   // (MAYA_NC_DECODE_NOSYNC: the first card's word, not the event)
         p.ns_val = 0;
         cudaSetDevice(lead.runtime);
+        const bool st_t = st_on_;
+        const auto st_r0 = st_t ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
         if (tpf_idx >= 0) {
             tpf_host_wait_req(tpf_idx, p.tpf_val);
+            if (st_t) { st_h_wait_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - st_r0).count(); }
         } else if (ns_val != 0) {
             ns_host_wait(ns_val);
         } else {
@@ -36915,6 +36928,11 @@ class cuda_backend final : public backend {
         }
 #endif
         ssd_ahead_post(l, p.T);   // (the request event covers the guess's copy: it was queued before the request)
+        if (st_t) {
+            st_h_resolve_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - st_r0).count();
+            ++st_h_checks_;
+            if (!miss.empty()) { ++st_h_miss_; }
+        }
         cudaSetDevice(cur.runtime);
     }
 
