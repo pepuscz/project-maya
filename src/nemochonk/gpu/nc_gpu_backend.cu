@@ -26604,6 +26604,7 @@ class cuda_backend final : public backend {
             if (ar_buf_.one_stage) { std::fprintf(stderr, "nemochonk: MAYA_NC_AR_ONE: one-barrier decode all-reduces\n"); }
             if (ssd_ahead_whole_skip_) { std::fprintf(stderr, "nemochonk: MAYA_NC_SSD_AHEAD_WHOLE_SKIP: no NVMe guess in whole-block prefetch steps\n"); }
             if (ssd_late_defer_) { std::fprintf(stderr, "nemochonk: MAYA_NC_SSD_LATE_DEFER: the NVMe late check resolves when its request flag is up, not at its join\n"); }
+            if (ssd_ahead_peer_) { std::fprintf(stderr, "nemochonk: MAYA_NC_SSD_AHEAD_PEER: the decode NVMe guess runs on the second card\n"); }
             if (ssd_ring_freq_w_ > 0) { std::fprintf(stderr, "nemochonk: MAYA_NC_SSD_RING_FREQ=%d: the NVMe ring evicts by last use + %d lookups a pick (up to 16)\n", ssd_ring_freq_w_, ssd_ring_freq_w_); }
             if (ssd_ahead_late_) { std::fprintf(stderr, "nemochonk: MAYA_NC_SSD_AHEAD_LATE: the NVMe guess follows the helper request\n"); }
             if (f32_rows_wg_ != 8) { std::fprintf(stderr, "nemochonk: MAYA_NC_F32_ROWS_WG: %d rows a workgroup\n", f32_rows_wg_); }
@@ -29596,6 +29597,13 @@ class cuda_backend final : public backend {
         int32_t * ids_h = nullptr;      // pinned; read only after a sync that follows its copy
         cudaEvent_t ev = nullptr;       // MAYA_NC_SSD_AHEAD_LATE: recorded after the copy; ssd_ahead_post waits for it
         bool      ev_pending = false;
+        // MAYA_NC_SSD_AHEAD_PEER: the guess made on the second card - its own device buffers, host copy and event
+        bool      from_peer = false;
+        size_t    cap1 = 0;
+        int32_t * ids_d1 = nullptr;
+        float *   wts_d1 = nullptr;
+        int32_t * ids_h1 = nullptr;
+        cudaEvent_t ev1 = nullptr;
     };
     SsdAheadGuess ssd_ahead_guess_;
     // MAYA_NC_SSD_AHEAD_LATE=1 (opt-in, with MAYA_NC_SSD_AHEAD=1, the flag-exchange layout MAYA_NC_TP_FLAG_SYNC): the
@@ -29606,6 +29614,16 @@ class cuda_backend final : public backend {
     // advice: logits, answers and ring contents are those of the knob off.  Unset / 0: as before
     bool ssd_ahead_late_ = (env_flag("MAYA_NC_SSD_AHEAD_LATE") == 1);
     bool ssd_ahead_whole_skip_ = (env_flag("MAYA_NC_SSD_AHEAD_WHOLE_SKIP") == 1);
+    // MAYA_NC_SSD_AHEAD_PEER=1 (opt-in, with MAYA_NC_SSD_AHEAD_LATE=1, two or more lead cards, the flag exchange): a
+    // decode block's guess of the next block's NVMe experts (the next router's GEMV and top-k on this block's
+    // shortcut) runs on the second card, right after its own router, instead of on the first card after the
+    // request.  The first card sets the round's pace (the second waits for it in every all-reduce), so its ~35 us a
+    // MoE block of guess leave the critical path.  The second card holds the same rows and its own copy of every
+    // router: the same ids.  Its copy goes to a host buffer of its own, with an event of its own that
+    // ssd_ahead_post waits for.  The guess only steers page-cache advice: logits and ring contents are unchanged.
+    // Unset / 0: on the first card
+    bool ssd_ahead_peer_ = (env_flag("MAYA_NC_SSD_AHEAD_PEER") == 1);
+    bool ssd_ahead_peer_block_ = false;   // (this block's guess went out on the second card)
     // MAYA_NC_SSD_AHEAD_WIDE=N (opt-in, 0..32, with MAYA_NC_SSD_AHEAD=1): the guess takes each row's k + N best experts
     // of the next block, not its k - a wider net for the picks the residual stream moves between blocks, read with the
     // NVMe bandwidth a decode round leaves idle.  Posted rank by rank (every row's best first), so a post that the next
@@ -37323,6 +37341,62 @@ class cuda_backend final : public backend {
         g.layer = nx.layer_idx;
         g.T = T;
         g.k = kg;
+        g.from_peer = false;
+    }
+
+    // MAYA_NC_SSD_AHEAD_PEER: the guess for the block after lv's on the second card (its stream, its copy of the next
+    // router, its shortcut).  Called right after the second card's own router; true if it went out.
+    bool ssd_ahead_guess_peer(std::vector<LayerGpu> & lv, int T) {
+        if (!ssd_ahead_peer_ || !ssd_ahead_on_ || !ssd_ahead_late_ || ssd_late_defer_ || tp_n_ < 2 || T > 8 ||
+            lv.size() < 2) {
+            return false;
+        }
+        const LayerGpu & l0 = lv[0];
+        if (!l0.has_ssd || l0.is_mtp || l0.layer_idx >= n_layer_ || l0.layer_idx + 1 >= n_layer_) { return false; }
+        const uint32_t nil = l0.layer_idx + 1;
+        LayerGpu & nx0 = prim_layer(nil);
+        if (layers_tp_.size() <= nil || layers_tp_[nil].size() < 2) { return false; }
+        LayerGpu & nx1 = layers_tp_[nil][1];
+        if (nx0.ffn != ffn_kind::moe || !nx0.has_ssd || nx1.ffn_gate_inp.d == nullptr ||
+            (nx1.ffn_gate_inp.type != T_BF16 && nx1.ffn_gate_inp.type != T_F32) ||
+            nx1.ffn_gate_inp.n_out != (int64_t) n_exp_) {
+            return false;
+        }
+        const int    kg    = ssd_ahead_k();
+        const size_t n_sel = (size_t) T * (size_t) kg;
+        SsdAheadGuess & g = ssd_ahead_guess_;
+        DevCtx & d1 = devs_[1];
+        if (g.cap1 < n_sel) {
+            if (g.cap1 != 0) { return false; }
+            const size_t cap = (size_t) std::max<int>(batch_max_, T) * (size_t) std::max<int>(1, kg);
+            NCCK(cudaMalloc(reinterpret_cast<void **>(&g.ids_d1), cap * sizeof(int32_t)));
+            NCCK(cudaMalloc(reinterpret_cast<void **>(&g.wts_d1), cap * sizeof(float)));
+            NCCK(cudaHostAlloc(reinterpret_cast<void **>(&g.ids_h1), cap * sizeof(int32_t), cudaHostAllocPortable));
+            host_pinned_allocs_.push_back(g.ids_h1);
+            NCCK(cudaEventCreateWithFlags(&g.ev1, cudaEventDisableTiming));
+            g.cap1 = cap;
+        }
+        Workspace & w = d1.ws;
+        launch_gemm(w, nx1.ffn_gate_inp, w.shortcut, (int) E_, w.router_logits, (int) n_exp_, T,
+                    has_prepped_bf16(w, w.shortcut, T, (int) E_), d1.stream);
+        if (n_exp_ <= 512) {
+            router_topk_256_kernel<<<T, 256, 0, d1.stream>>>(w.router_logits, nx1.router_bias_d, (int) n_exp_, kg,
+                                                             m_.hp.router_bias_space == "logit" ? 1 : 0,
+                                                             m_.hp.expert_weights_scale, g.ids_d1, g.wts_d1);
+        } else {
+            router_topk_kernel<32><<<T, 32, 0, d1.stream>>>(w.router_logits, nx1.router_bias_d, (int) n_exp_, kg,
+                                                            m_.hp.router_bias_space == "logit" ? 1 : 0,
+                                                            m_.hp.expert_weights_scale, g.ids_d1, g.wts_d1);
+        }
+        NCCK(cudaGetLastError());
+        NCCK(cudaMemcpyAsync(g.ids_h1, g.ids_d1, n_sel * sizeof(int32_t), cudaMemcpyDeviceToHost, d1.stream));
+        NCCK(cudaEventRecord(g.ev1, d1.stream));
+        g.layer = nil;
+        g.T = T;
+        g.k = kg;
+        g.from_peer = true;
+        g.ev_pending = true;
+        return true;
     }
 
     // MAYA_NC_SSD_AHEAD: after block cur's NVMe reads (all of them done - the ring is not touched here), the next
@@ -37347,8 +37421,11 @@ class cuda_backend final : public backend {
         if (guess) { ssd_ahead_guess_.layer = UINT32_MAX; }
         if (ssd_ahead_guess_.ev_pending) {   // (MAYA_NC_SSD_AHEAD_LATE: the copy of the ids read below)
             ssd_ahead_guess_.ev_pending = false;
-            if (guess) { NCCK(cudaEventSynchronize(ssd_ahead_guess_.ev)); }
+            if (guess) {   // (MAYA_NC_SSD_AHEAD_PEER: the second card's copy and event)
+                NCCK(cudaEventSynchronize(ssd_ahead_guess_.from_peer ? ssd_ahead_guess_.ev1 : ssd_ahead_guess_.ev));
+            }
         }
+        const int32_t * const gids = ssd_ahead_guess_.from_peer ? ssd_ahead_guess_.ids_h1 : ssd_ahead_guess_.ids_h;
         if (cur.layer_idx + 1 >= n_prim_layers() || cur.layer_idx >= n_layer_) { return; }
         LayerGpu & nx = prim_layer(cur.layer_idx + 1);
         const bool whole = (uint64_t) T * (uint64_t) k_ >= (uint64_t) n_exp_;
@@ -37389,10 +37466,10 @@ class cuda_backend final : public backend {
             const int kg = ssd_ahead_guess_.k;
             if (kg > (int) k_) {
                 for (int j = 0; j < kg; ++j) {
-                    for (int r = 0; r < T; ++r) { add(ssd_ahead_guess_.ids_h[(size_t) r * (size_t) kg + (size_t) j]); }
+                    for (int r = 0; r < T; ++r) { add(gids[(size_t) r * (size_t) kg + (size_t) j]); }
                 }
             } else {
-                for (size_t i = 0; i < (size_t) T * (size_t) kg; ++i) { add(ssd_ahead_guess_.ids_h[i]); }
+                for (size_t i = 0; i < (size_t) T * (size_t) kg; ++i) { add(gids[i]); }
             }
         } else {
             for (uint32_t e = 0; e < n_exp_; ++e) { add((int32_t) e); }
@@ -37976,7 +38053,9 @@ class cuda_backend final : public backend {
         tpf_pack_req_signal_kernel<<<1, 256, 0, st>>>(w.latent, w.router_ids, w.router_wts, n_lat, n_kw,
                                                        ex.d_lead_req, tpf_word(0, idx, false), val);
         NCCK(cudaGetLastError());
-        if (ssd_ahead_on_ && ssd_ahead_late_) {   // (MAYA_NC_SSD_AHEAD_LATE: behind the request, its own event)
+        const bool peer_guessed = ssd_ahead_peer_block_;   // (MAYA_NC_SSD_AHEAD_PEER: the second card made it)
+        ssd_ahead_peer_block_ = false;
+        if (ssd_ahead_on_ && ssd_ahead_late_ && !peer_guessed) {   // (MAYA_NC_SSD_AHEAD_LATE: behind the request, its own event)
             ssd_ahead_launch_guess(l, w, T, st);
             SsdAheadGuess & g = ssd_ahead_guess_;
             if (g.layer != UINT32_MAX) {
@@ -44176,10 +44255,13 @@ class cuda_backend final : public backend {
     // may wait in here (the ids' read-back, an NVMe read), and nothing of theirs waits on it - no all-reduce of this
     // block is queued yet.  Returns the exchange slot.
     int tpmx_route(std::vector<LayerGpu> & lv, int T) {
+        const bool flag_block = ssd_ahead_peer_ && tpf_layer_ok(lv[0], T);   // (MAYA_NC_SSD_AHEAD_PEER: tpf_dispatch's)
+        ssd_ahead_peer_block_ = false;
         for (int di = tp_n_ - 1; di >= 1; --di) {
             DevCtx & d = devs_[(size_t) di];
             cudaSetDevice(d.runtime);
             route_moe_tp_peer(lv[(size_t) di], d.ws, T, d.stream);
+            if (di == 1 && flag_block && tpa_layer_ == nullptr) { ssd_ahead_peer_block_ = ssd_ahead_guess_peer(lv, T); }
         }
         DevCtx & d0 = devs_[0];
         cudaSetDevice(d0.runtime);
