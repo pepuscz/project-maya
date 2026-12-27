@@ -6375,6 +6375,57 @@ __global__ void wide_read_rmsnorm_kernel(const float * __restrict__ streams, con
     }
 }
 
+// MAYA_NC_WIDE_READ_EXACT: wide_read_kernel + rmsnorm_kernel (the E > 4096 path) in one launch, bit-identical to the
+// pair.  Every element is the pair's: the same accumulation over the streams (float4 loads, each component the
+// pair's own expression), kept in shared memory; then each thread sums the squares of exactly the elements it sums
+// in rmsnorm_kernel, in the same order, with the same block reduction (256 threads), the same scale and the same
+// product.  Saves a launch, the gap before it and the norm's global re-read of the row (rmsnorm_kernel's two
+// passes over 22 KiB at one block a row are latency-bound: ~9 us a call at decode).
+__global__ void wide_read_rmsnorm_exact_kernel(const float * __restrict__ streams, const float * __restrict__ factors,
+                                               const float * __restrict__ norm, float * __restrict__ out,
+                                               int n_embd, int n_streams, float eps) {
+    nc_pdl_wait();
+    nc_pdl_trigger();
+    extern __shared__ float sh_acc[];
+    __shared__ float red[8];
+    const int t   = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const int nt  = (int) blockDim.x;
+    const float * st = streams + (size_t) t * n_streams * n_embd;
+    float *       yr = out + (size_t) t * n_embd;
+    if ((n_embd & 3) == 0) {
+        const int n4 = n_embd >> 2;
+        float4 * sh4 = reinterpret_cast<float4 *>(sh_acc);
+        for (int i = tid; i < n4; i += nt) {
+            float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int s = 0; s < n_streams; ++s) {
+                const float  f = factors[s];
+                const float4 v = reinterpret_cast<const float4 *>(st + (size_t) s * n_embd)[i];
+                acc.x += f * v.x;
+                acc.y += f * v.y;
+                acc.z += f * v.z;
+                acc.w += f * v.w;
+            }
+            sh4[i] = acc;
+        }
+    } else {
+        for (int i = tid; i < n_embd; i += nt) {
+            float acc = 0.0f;
+            for (int s = 0; s < n_streams; ++s) { acc += factors[s] * st[(size_t) s * n_embd + i]; }
+            sh_acc[i] = acc;
+        }
+    }
+    __syncthreads();
+    float sum = 0.0f;
+    for (int i = tid; i < n_embd; i += nt) {
+        const float v = sh_acc[i];
+        sum += v * v;
+    }
+    const float tot   = nc_block_sum(sum, red);
+    const float scale = rsqrtf(tot / (float) n_embd + eps);
+    for (int i = tid; i < n_embd; i += nt) { yr[i] = (sh_acc[i] * scale) * norm[i]; }
+}
+
 // Fused dual wide_read + RMSNorm (attn + moe shortcut): reads w.streams once instead of twice (-28 launches/tok,
 // and saves 28 x 144 MiB stream reads during prefill; optional BF16 output skips prep_x_bf16 on HIP).
 __global__ void wide_read_rmsnorm2_kernel(const float * __restrict__ streams,
@@ -29614,6 +29665,16 @@ class cuda_backend final : public backend {
     // advice: logits, answers and ring contents are those of the knob off.  Unset / 0: as before
     bool ssd_ahead_late_ = (env_flag("MAYA_NC_SSD_AHEAD_LATE") == 1);
     bool ssd_ahead_whole_skip_ = (env_flag("MAYA_NC_SSD_AHEAD_WHOLE_SKIP") == 1);
+    // MAYA_NC_WIDE_READ_EXACT=1 (opt-in): for a model wider than 4096 (no fused wide read), the stream read and its
+    // RMSNorm run as one launch (wide_read_rmsnorm_exact_kernel), bit-identical to the pair.  Unset / 0: the pair
+    bool wide_read_exact_ = [] {
+        const bool v = env_flag("MAYA_NC_WIDE_READ_EXACT") == 1;
+        if (v) {
+            std::fprintf(stderr, "maya-nemochonk: wide read exact: the stream read and its RMSNorm in one launch, "
+                                 "bit-identical (MAYA_NC_WIDE_READ_EXACT)\n");
+        }
+        return v;
+    }();
     // MAYA_NC_SSD_AHEAD_PEER=1 (opt-in, with MAYA_NC_SSD_AHEAD_LATE=1, two or more lead cards, the flag exchange): a
     // decode block's guess of the next block's NVMe experts (the next router's GEMV and top-k on this block's
     // shortcut) runs on the second card, right after its own router, instead of on the first card after the
@@ -35893,6 +35954,9 @@ class cuda_backend final : public backend {
         if (E_ <= 4096) {
             pdl_launch(wide_read_rmsnorm_kernel, T, 256, (size_t) E_ * sizeof(float), st,
                        w.streams, factors, norm, out, (int) E_, (int) S_, rms_eps_, bf16_out);
+        } else if (wide_read_exact_ && bf16_out == nullptr && E_ <= 12288) {   // (MAYA_NC_WIDE_READ_EXACT)
+            pdl_launch(wide_read_rmsnorm_exact_kernel, T, 256, (size_t) E_ * sizeof(float), st,
+                       w.streams, factors, norm, out, (int) E_, (int) S_, rms_eps_);
         } else {
             wide_read_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, st>>>(
                 w.streams, factors, out, (int) E_, (int) S_);
