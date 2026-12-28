@@ -29745,8 +29745,35 @@ class cuda_backend final : public backend {
         int32_t * ids_d2 = nullptr;
         float *   wts_d2 = nullptr;
         int32_t * ids_h2 = nullptr;
+        // MAYA_NC_SSD_AHEAD_MAPPED: the device's view of ids_h / ids_h1 / ids_h2 (mapped pinned memory) the top-k
+        // writes the ids to directly - no device buffer and no copy (nullptr: off or not mapped)
+        int32_t * ids_hd = nullptr;
+        int32_t * ids_hd1 = nullptr;
+        int32_t * ids_hd2 = nullptr;
     };
     SsdAheadGuess ssd_ahead_guess_;
+    // MAYA_NC_SSD_AHEAD_MAPPED=1 (opt-in): the NVMe lookahead's guessed ids (ssd_ahead_launch_guess, its deeper and its
+    // second-card guess) are written by the router top-k straight into mapped pinned host memory instead of a device
+    // buffer copied down after it - one device-to-host copy (a blit launch) less for each guess, ~24 a decode round on
+    // two cards.  Every reader of the host ids already syncs after the guess (the event recorded after it, or the
+    // stream sync of the request's read-back), and a kernel's writes to host memory are visible once it has finished:
+    // the same ids, read at the same point.  Unset / 0: the device buffer and copy as before
+    bool ssd_ahead_mapped_ = (env_flag("MAYA_NC_SSD_AHEAD_MAPPED") == 1);
+    // (allocates the pinned host ids buffer, mapped when MAYA_NC_SSD_AHEAD_MAPPED is on; *hd: its device view or nullptr)
+    void ssd_ahead_alloc_host_ids(int32_t ** h, int32_t ** hd, size_t cap) {
+        const unsigned fl = cudaHostAllocPortable | (ssd_ahead_mapped_ ? cudaHostAllocMapped : 0u);
+        NCCK(cudaHostAlloc(reinterpret_cast<void **>(h), cap * sizeof(int32_t), fl));
+        host_pinned_allocs_.push_back(*h);
+        *hd = nullptr;
+        if (ssd_ahead_mapped_) {
+            void * dp = nullptr;
+            if (cudaHostGetDevicePointer(&dp, *h, 0) == cudaSuccess && dp != nullptr) {
+                *hd = static_cast<int32_t *>(dp);
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+    }
     // MAYA_NC_SSD_AHEAD_LATE=1 (opt-in, with MAYA_NC_SSD_AHEAD=1, the flag-exchange layout MAYA_NC_TP_FLAG_SYNC): the
     // guess goes out on the lead's stream after the block's request (latent_down and the pack that starts the
     // helper) instead of before it, so the helper's pass no longer waits for a second router GEMV and top-k.  The
@@ -37494,8 +37521,7 @@ class cuda_backend final : public backend {
             const size_t cap = (size_t) std::max<int>(batch_max_, T) * (size_t) std::max<int>(1, kg);
             NCCK(cudaMalloc(reinterpret_cast<void **>(&g.ids_d), cap * sizeof(int32_t)));
             NCCK(cudaMalloc(reinterpret_cast<void **>(&g.wts_d), cap * sizeof(float)));
-            NCCK(cudaHostAlloc(reinterpret_cast<void **>(&g.ids_h), cap * sizeof(int32_t), cudaHostAllocPortable));
-            host_pinned_allocs_.push_back(g.ids_h);
+            ssd_ahead_alloc_host_ids(&g.ids_h, &g.ids_hd, cap);
             g.cap = cap;
         }
         launch_gemm(w, nx.ffn_gate_inp, w.shortcut, (int) E_, w.router_logits, (int) n_exp_, T,
@@ -37503,14 +37529,16 @@ class cuda_backend final : public backend {
         if (n_exp_ <= 512) {
             nc_router_topk_256(T, st, w.router_logits, nx.router_bias_d, (int) n_exp_, kg,
                                                       m_.hp.router_bias_space == "logit" ? 1 : 0,
-                                                      m_.hp.expert_weights_scale, g.ids_d, g.wts_d);
+                                                      m_.hp.expert_weights_scale, g.ids_hd ? g.ids_hd : g.ids_d, g.wts_d);
         } else {
             router_topk_kernel<32><<<T, 32, 0, st>>>(w.router_logits, nx.router_bias_d, (int) n_exp_, kg,
                                                      m_.hp.router_bias_space == "logit" ? 1 : 0,
-                                                     m_.hp.expert_weights_scale, g.ids_d, g.wts_d);
+                                                     m_.hp.expert_weights_scale, g.ids_hd ? g.ids_hd : g.ids_d, g.wts_d);
         }
         NCCK(cudaGetLastError());
-        NCCK(cudaMemcpyAsync(g.ids_h, g.ids_d, n_sel * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        if (g.ids_hd == nullptr) {   // (MAYA_NC_SSD_AHEAD_MAPPED: the top-k wrote them to the host already)
+            NCCK(cudaMemcpyAsync(g.ids_h, g.ids_d, n_sel * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        }
         g.layer = nx.layer_idx;
         g.T = T;
         g.k = kg;
@@ -37528,9 +37556,7 @@ class cuda_backend final : public backend {
                         const size_t cap = (size_t) std::max<int>(batch_max_, T) * (size_t) k_;
                         NCCK(cudaMalloc(reinterpret_cast<void **>(&g.ids_d2), cap * sizeof(int32_t)));
                         NCCK(cudaMalloc(reinterpret_cast<void **>(&g.wts_d2), cap * sizeof(float)));
-                        NCCK(cudaHostAlloc(reinterpret_cast<void **>(&g.ids_h2), cap * sizeof(int32_t),
-                                           cudaHostAllocPortable));
-                        host_pinned_allocs_.push_back(g.ids_h2);
+                        ssd_ahead_alloc_host_ids(&g.ids_h2, &g.ids_hd2, cap);
                         g.cap2 = cap;
                     }
                     if (g.cap2 >= n2_sel) {
@@ -37539,14 +37565,18 @@ class cuda_backend final : public backend {
                         if (n_exp_ <= 512) {
                             nc_router_topk_256(T, st, w.router_logits, n2.router_bias_d, (int) n_exp_,
                                                                       (int) k_, m_.hp.router_bias_space == "logit" ? 1 : 0,
-                                                                      m_.hp.expert_weights_scale, g.ids_d2, g.wts_d2);
+                                                                      m_.hp.expert_weights_scale,
+                                                                      g.ids_hd2 ? g.ids_hd2 : g.ids_d2, g.wts_d2);
                         } else {
                             router_topk_kernel<32><<<T, 32, 0, st>>>(w.router_logits, n2.router_bias_d, (int) n_exp_,
                                                                      (int) k_, m_.hp.router_bias_space == "logit" ? 1 : 0,
-                                                                     m_.hp.expert_weights_scale, g.ids_d2, g.wts_d2);
+                                                                     m_.hp.expert_weights_scale,
+                                                                     g.ids_hd2 ? g.ids_hd2 : g.ids_d2, g.wts_d2);
                         }
                         NCCK(cudaGetLastError());
-                        NCCK(cudaMemcpyAsync(g.ids_h2, g.ids_d2, n2_sel * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+                        if (g.ids_hd2 == nullptr) {
+                            NCCK(cudaMemcpyAsync(g.ids_h2, g.ids_d2, n2_sel * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+                        }
                         g.layer2 = il2;
                         g.T2 = T;
                     }
@@ -37582,8 +37612,7 @@ class cuda_backend final : public backend {
             const size_t cap = (size_t) std::max<int>(batch_max_, T) * (size_t) std::max<int>(1, kg);
             NCCK(cudaMalloc(reinterpret_cast<void **>(&g.ids_d1), cap * sizeof(int32_t)));
             NCCK(cudaMalloc(reinterpret_cast<void **>(&g.wts_d1), cap * sizeof(float)));
-            NCCK(cudaHostAlloc(reinterpret_cast<void **>(&g.ids_h1), cap * sizeof(int32_t), cudaHostAllocPortable));
-            host_pinned_allocs_.push_back(g.ids_h1);
+            ssd_ahead_alloc_host_ids(&g.ids_h1, &g.ids_hd1, cap);
             NCCK(cudaEventCreateWithFlags(&g.ev1, cudaEventDisableTiming));
             g.cap1 = cap;
         }
@@ -37593,14 +37622,18 @@ class cuda_backend final : public backend {
         if (n_exp_ <= 512) {
             nc_router_topk_256(T, d1.stream, w.router_logits, nx1.router_bias_d, (int) n_exp_, kg,
                                                              m_.hp.router_bias_space == "logit" ? 1 : 0,
-                                                             m_.hp.expert_weights_scale, g.ids_d1, g.wts_d1);
+                                                             m_.hp.expert_weights_scale,
+                                                             g.ids_hd1 ? g.ids_hd1 : g.ids_d1, g.wts_d1);
         } else {
             router_topk_kernel<32><<<T, 32, 0, d1.stream>>>(w.router_logits, nx1.router_bias_d, (int) n_exp_, kg,
                                                             m_.hp.router_bias_space == "logit" ? 1 : 0,
-                                                            m_.hp.expert_weights_scale, g.ids_d1, g.wts_d1);
+                                                            m_.hp.expert_weights_scale,
+                                                            g.ids_hd1 ? g.ids_hd1 : g.ids_d1, g.wts_d1);
         }
         NCCK(cudaGetLastError());
-        NCCK(cudaMemcpyAsync(g.ids_h1, g.ids_d1, n_sel * sizeof(int32_t), cudaMemcpyDeviceToHost, d1.stream));
+        if (g.ids_hd1 == nullptr) {
+            NCCK(cudaMemcpyAsync(g.ids_h1, g.ids_d1, n_sel * sizeof(int32_t), cudaMemcpyDeviceToHost, d1.stream));
+        }
         NCCK(cudaEventRecord(g.ev1, d1.stream));
         g.layer = nil;
         g.T = T;
