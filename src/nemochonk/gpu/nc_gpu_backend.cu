@@ -37244,7 +37244,12 @@ class cuda_backend final : public backend {
         } else {
             std::snprintf(why, sizeof(why), ", auto: MemAvailable less %.1f GiB", margin_gib);
         }
-        const bool warm = env_flag("MAYA_NC_SSD_KEEP_WARM") == 1 && !pick.empty();
+        static const int warm_mode = [] {
+            const char * v = std::getenv("MAYA_NC_SSD_KEEP_WARM");
+            const int m = v != nullptr ? std::atoi(v) : 0;
+            return (m == 1 || m == 2) ? m : 0;
+        }();
+        const bool warm = warm_mode != 0 && !pick.empty();
         std::fprintf(stderr, "maya-nemochonk: NVMe keep set: %zu experts, %.1f GiB of %.1f GiB (MemAvailable %.1f GiB)"
                              "%s; the other %zu experts' reads drop their pages%s\n",
                      pick.size(), (double) kept / gib, (double) set_bytes / gib,
@@ -37259,7 +37264,7 @@ class cuda_backend final : public backend {
                 rs.push_back({l.up_df, l.up_file_off + (uint64_t) e * l.up_stride, (uint64_t) l.up_stride});
                 rs.push_back({l.dn_df, l.dn_file_off + (uint64_t) e * l.dn_stride, (uint64_t) l.dn_stride});
             }
-            ssd_keep_warm_.start(std::move(rs), margin);
+            ssd_keep_warm_.start(std::move(rs), margin, 100, 1u << 20, warm_mode == 2 ? 2000 : 0);
         }
     }
 
