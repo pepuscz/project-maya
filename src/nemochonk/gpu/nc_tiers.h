@@ -872,6 +872,15 @@ inline void run_ssd_jobs(const std::vector<SsdCopyJob> & jobs, bool drop_mmap, b
             KeepStats::active().fetch_sub(1, std::memory_order_relaxed);
         }
     } active_guard;
+    // MAYA_NC_SSD_OTHER_DIRECT=1 (opt-in, with MAYA_NC_SSD_KEEP_GIB): an NVMe expert outside the keep set is read
+    // with O_DIRECT (read_at: the direct descriptor, its bounce buffer where the ring slot is not aligned) instead of
+    // through the page cache and then dropped.  A buffered read of the other set (~20 GB a long prompt) first fills
+    // the LRU and evicts keep pages before its DONTNEED - the keep set measured 5-7 % cached on the second 32K read of
+    // a load.  The same bytes to the same places: only the path changes.  Unset / 0: as before
+    static const bool other_direct = [] {
+        const char * v = std::getenv("MAYA_NC_SSD_OTHER_DIRECT");
+        return v != nullptr && std::atoi(v) == 1;
+    }();
     auto run_one = [drop_mmap, cached](const SsdCopyJob & j) {
         const auto t0 = std::chrono::steady_clock::now();
         auto done = [&]() -> uint64_t {
@@ -881,10 +890,11 @@ inline void run_ssd_jobs(const std::vector<SsdCopyJob> & jobs, bool drop_mmap, b
             return t;
         };
         const bool klass = cached && j.keep >= 0;
+        const bool via_cache = cached && !(other_direct && j.keep == 0);
         size_t hit = 0;
         if (j.df && j.df->is_open() &&
-            (cached ? j.df->read_cached(j.dst, j.nbytes, j.file_off, klass ? &hit : nullptr)
-                    : j.df->read_at(j.dst, j.nbytes, j.file_off))) {
+            (via_cache ? j.df->read_cached(j.dst, j.nbytes, j.file_off, klass ? &hit : nullptr)
+                       : j.df->read_at(j.dst, j.nbytes, j.file_off))) {
             const uint64_t t = done();
             if (klass) {
                 const bool fast = (double) j.nbytes * 1e9 > ReadStats::kFastBytesPerSec * (double) std::max<uint64_t>(1, t);
@@ -896,7 +906,9 @@ inline void run_ssd_jobs(const std::vector<SsdCopyJob> & jobs, bool drop_mmap, b
                     KeepStats::other_bytes().fetch_add(j.nbytes, std::memory_order_relaxed);
                     KeepStats::other_hit().fetch_add(hit, std::memory_order_relaxed);
                     if (fast) { KeepStats::other_fast().fetch_add(j.nbytes, std::memory_order_relaxed); }
-                    KeepStats::dropped().fetch_add(j.df->drop_cached(j.file_off, j.nbytes), std::memory_order_relaxed);
+                    if (via_cache) {
+                        KeepStats::dropped().fetch_add(j.df->drop_cached(j.file_off, j.nbytes), std::memory_order_relaxed);
+                    }
                 }
             }
             return;
