@@ -29565,6 +29565,7 @@ class cuda_backend final : public backend {
     std::vector<const uint8_t *> delta_up_h_, delta_dn_h_;
     bool ssd_congruent_env_ = [] { const char * v = std::getenv("MAYA_NC_SSD_CONGRUENT"); return v == nullptr || std::atoi(v) != 0; }();
     bool ssd_ring_congruent_ = false;
+    bool ssd_congruent_prompt_ = [] { const char * v = std::getenv("MAYA_NC_SSD_CONGRUENT_PROMPT"); return v != nullptr && std::atoi(v) == 1; }();
     bool helper_overflow_ = [] { const char * v = std::getenv("MAYA_NC_HELPER_OVERFLOW"); return v == nullptr || std::atoi(v) != 0; }();
     bool mixed_zerocopy_ = false;
     bool mixed_lead_zerocopy_ = false;
@@ -41266,13 +41267,18 @@ class cuda_backend final : public backend {
                         src_dns[si] = l.dn_ram_h + rslot * l.dn_stride;
                     } else {
                         const size_t rpos = (size_t) b * (size_t) d.sdma_slots + si;
-                        uint8_t * dst_h_up = d.ssd_ring_up_h + rpos * d.ssd_ring_up_stride;
-                        uint8_t * dst_h_dn = d.ssd_ring_dn_h + rpos * d.ssd_ring_dn_stride;
+                        const uint64_t up_foff = l.up_file_off + (uint64_t) eid * l.up_stride;
+                        const uint64_t dn_foff = l.dn_file_off + (uint64_t) eid * l.dn_stride;
+                        // MAYA_NC_SSD_CONGRUENT_PROMPT=1 (with the congruent ring): the prompt step's slot holds the
+                        // expert as far into a block as its file does, so a direct read lands without the bounce copy
+                        const bool cg = ssd_ring_congruent_ && ssd_congruent_prompt_;
+                        uint8_t * dst_h_up = d.ssd_ring_up_h + rpos * d.ssd_ring_up_stride + (cg ? (size_t) (up_foff & 4095u) : 0u);
+                        uint8_t * dst_h_dn = d.ssd_ring_dn_h + rpos * d.ssd_ring_dn_stride + (cg ? (size_t) (dn_foff & 4095u) : 0u);
                         const int8_t kc = ssd_keep_class(l, eid);   // (MAYA_NC_SSD_KEEP_GIB)
                         ssd_jobs.push_back({dst_h_up, l.h_up_src + (size_t) eid * l.up_stride,
-                                            l.up_df, l.up_file_off + (uint64_t) eid * l.up_stride, (size_t) l.up_stride, kc});
+                                            l.up_df, up_foff, (size_t) l.up_stride, kc});
                         ssd_jobs.push_back({dst_h_dn, l.h_dn_src + (size_t) eid * l.dn_stride,
-                                            l.dn_df, l.dn_file_off + (uint64_t) eid * l.dn_stride, (size_t) l.dn_stride, kc});
+                                            l.dn_df, dn_foff, (size_t) l.dn_stride, kc});
                         src_ups[si] = dst_h_up;
                         src_dns[si] = dst_h_dn;
                     }
