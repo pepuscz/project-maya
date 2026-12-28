@@ -5,6 +5,7 @@
 #include "nc_convo.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -42,6 +43,8 @@ double mib(uint64_t b) {
 const char     FILE_MAGIC[4] = {'Q', '4', 'C', 'V'};
 const uint32_t FILE_VERSION  = 1;
 const char     LIVE_MAGIC[4] = {'N', 'C', 'L', 'V'};
+const char     DIR_MAGIC[4]  = {'N', 'C', 'S', 'D'};
+const uint32_t DIR_VERSION   = 1;
 const uint32_t LIVE_VERSION  = 1;
 
 // --- little-endian bytes ---------------------------------------------------------------------------------------
@@ -148,6 +151,7 @@ struct convo::impl {
         int64_t              pos  = 0;
         bool                 root = false;
         std::vector<uint8_t> bytes;
+        uint64_t             len  = 0;  // (in a file: the bytes' length, the bytes themselves not in RAM)
     };
     struct kept_conv {
         std::vector<int32_t>      hist;
@@ -156,8 +160,15 @@ struct convo::impl {
         std::vector<kept_point>   pts;
         uint64_t                  used   = 0;
         bool                      pinned = false;
+        std::string               file;            // MAYA_NC_SLOT_DIR: its file (state and points there, not in RAM)
+        uint64_t                  disk      = 0;   // that file's length
+        uint64_t                  state_len = 0;   // (in a file: the state's length)
+        uint64_t                  stamp     = 0;   // when it was set aside (wall clock, ns): the order across starts
 
         uint64_t bytes() const {
+            if (!file.empty()) {
+                return disk;
+            }
             uint64_t b = state.size() + hist.size() * sizeof(int32_t);
             for (const kept_point & k : pts) {
                 b += k.bytes.size();
@@ -185,7 +196,8 @@ struct convo::impl {
     std::vector<int64_t> plan_prot;   // its len - 1 and last-turn points
 
     std::vector<kept_conv> kept;
-    uint64_t               kept_b = 0;
+    uint64_t               kept_b = 0;   // what they hold: in RAM, or in their files with MAYA_NC_SLOT_DIR
+    uint32_t               dir_serial = 0;
     // the steering setting the live and kept conversations were read with (set_steer); 0 = none
     uint32_t steer_key  = 0;
     bool     steer_seen = false;
@@ -376,8 +388,319 @@ struct convo::impl {
         return v;
     }
 
+    // --- kept conversations as files (MAYA_NC_SLOT_DIR) ---------------------------------------------------------
+    // nc-<stamp>-<n>.slot: NCSD | version | key | stamp | pinned | history | pictures | points (pos, root, length) |
+    // the state's length | CRC-32 of all before it; then the state's bytes and the points' bytes, in that order
+    static uint64_t wall_ns() {
+        return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    }
+
+    std::vector<uint8_t> dir_head(const kept_conv & c) const {
+        std::vector<uint8_t> h;
+        h.insert(h.end(), DIR_MAGIC, DIR_MAGIC + 4);
+        put_u32(h, DIR_VERSION);
+        put_u32(h, (uint32_t) o.key.size());
+        h.insert(h.end(), o.key.begin(), o.key.end());
+        put_u64(h, c.stamp);
+        put_u8(h, c.pinned ? 1 : 0);
+        put_u64(h, (uint64_t) c.hist.size());
+        for (int32_t t : c.hist) {
+            put_u32(h, (uint32_t) t);
+        }
+        put_u32(h, (uint32_t) c.pics.size());
+        for (const picture_mark & m : c.pics) {
+            put_u64(h, (uint64_t) m.start);
+            put_u64(h, m.digest);
+            put_u64(h, (uint64_t) m.span_len);
+        }
+        put_u32(h, (uint32_t) c.pts.size());
+        for (const kept_point & k : c.pts) {
+            put_u64(h, (uint64_t) k.pos);
+            put_u8(h, k.root ? 1 : 0);
+            put_u64(h, (uint64_t) k.bytes.size());
+        }
+        put_u64(h, (uint64_t) c.state.size());
+        put_u32(h, crc32_of(h.data(), h.size()));
+        return h;
+    }
+
+    // Writes c (its bytes in RAM) to a file of its own in the directory; on success its bytes leave RAM. false:
+    // nothing written (said why).
+    bool spill(kept_conv & c) {
+        namespace fs = std::filesystem;
+        const auto      t0 = std::chrono::steady_clock::now();
+        std::error_code ec;
+        const fs::path  d = fs::u8path(o.dir);
+        fs::create_directories(d, ec);
+        c.stamp                    = wall_ns();
+        const std::vector<uint8_t> h = dir_head(c);
+        uint64_t total = h.size() + c.state.size();
+        for (const kept_point & k : c.pts) {
+            total += k.bytes.size();
+        }
+        const fs::space_info sp = fs::space(d, ec);
+        if (ec || sp.available < total || sp.available - total < o.dir_floor) {
+            say(fmt("maya-nemochonk: slots: a conversation of %zu tokens (%.1f MiB) is not kept: ", c.hist.size(),
+                    mib(total)) +
+                o.dir + fmt(" would keep less than %.0f MiB free", mib(o.dir_floor)));
+            return false;
+        }
+        const fs::path p =
+            d / fmt("nc-%020llu-%u.slot", (unsigned long long) c.stamp, (unsigned) (++dir_serial));
+        fs::path tmp = p;
+        tmp += ".tmp";
+        {
+            // written through, then dropped from the page cache: the cached experts stay where they are
+            const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+            bool      ok = fd >= 0;
+            const auto put = [&](const uint8_t * b, size_t n) {
+                while (ok && n > 0) {
+                    const ssize_t w = ::write(fd, b, std::min<size_t>(n, (size_t) 1 << 30));
+                    if (w < 0 && errno == EINTR) {
+                        continue;
+                    }
+                    ok = w > 0;
+                    b += ok ? w : 0;
+                    n -= ok ? (size_t) w : 0;
+                }
+            };
+            put(h.data(), h.size());
+            put(c.state.data(), c.state.size());
+            for (const kept_point & k : c.pts) {
+                put(k.bytes.data(), k.bytes.size());
+            }
+            if (fd >= 0) {
+#if defined(__linux__)
+                ok = ok && ::fdatasync(fd) == 0;
+                ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#else
+                ok = ok && ::fsync(fd) == 0;
+#endif
+                ok = (::close(fd) == 0) && ok;
+            }
+            if (!ok) {
+                fs::remove(tmp, ec);
+                say("maya-nemochonk: slots: could not write a kept conversation to " + o.dir);
+                return false;
+            }
+        }
+        fs::rename(tmp, p, ec);
+        if (ec) {
+            std::error_code ec2;
+            fs::remove(tmp, ec2);
+            say("maya-nemochonk: slots: could not name a kept conversation's file in " + o.dir + ": " + ec.message());
+            return false;
+        }
+        for (kept_point & k : c.pts) {
+            k.len = k.bytes.size();
+            std::vector<uint8_t>().swap(k.bytes);
+        }
+        c.state_len = c.state.size();
+        std::vector<uint8_t>().swap(c.state);
+        c.file = p.string();
+        c.disk = total;
+        say(fmt("maya-nemochonk: slots: wrote a conversation of %zu tokens (%.1f MiB) to its file in %.0f ms",
+                c.hist.size(), mib(total),
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()));
+        return true;
+    }
+
+    // Reads a slot file's head into c (history, pictures, the points' positions and lengths, the state's length)
+    // and leaves f at the state's bytes. Throws.
+    void dir_read_head(std::ifstream & f, uint64_t size, kept_conv & c) const {
+        std::vector<uint8_t> buf((size_t) std::min<uint64_t>(size, (uint64_t) 64 << 20));
+        f.read((char *) buf.data(), (std::streamsize) buf.size());
+        if (!f) {
+            throw error("its head could not be read");
+        }
+        reader r{buf.data(), buf.size()};
+        if (std::memcmp(r.take(4), DIR_MAGIC, 4) != 0) {
+            throw error("not a kept conversation's file");
+        }
+        if (r.u32() != DIR_VERSION) {
+            throw error("another version of the layout");
+        }
+        const uint32_t  kl = r.u32();
+        const uint8_t * kp = r.take(kl);
+        if (std::string((const char *) kp, kl) != o.key) {
+            throw error("another model's, engine's or settings'");
+        }
+        c.stamp           = r.u64();
+        c.pinned          = r.u8() != 0;
+        const uint64_t nh = r.u64();
+        if (nh == 0 || nh > (uint64_t) r.left / 4) {
+            throw error("a history of a wrong length");
+        }
+        c.hist.resize((size_t) nh);
+        for (auto & t : c.hist) {
+            t = (int32_t) r.u32();
+        }
+        const uint32_t npic = r.u32();
+        if (npic > (uint64_t) r.left / 24) {
+            throw error("too many pictures");
+        }
+        c.pics.resize(npic);
+        for (picture_mark & m : c.pics) {
+            m.start    = (int64_t) r.u64();
+            m.digest   = r.u64();
+            m.span_len = (int64_t) r.u64();
+        }
+        const uint32_t np = r.u32();
+        if (np > (uint32_t) std::max(0, o.points_max) + 64u) {
+            throw error("too many restore points");
+        }
+        uint64_t body = 0;
+        c.pts.clear();
+        for (uint32_t i = 0; i < np; ++i) {
+            kept_point k;
+            k.pos  = (int64_t) r.u64();
+            k.root = r.u8() != 0;
+            k.len  = r.u64();
+            if (k.pos <= 0 || k.pos > (int64_t) nh) {
+                throw error("a restore point past its conversation");
+            }
+            if (k.len > size || body > size - k.len) {
+                throw error("its points are longer than the file");
+            }
+            body += k.len;
+            c.pts.push_back(std::move(k));
+        }
+        c.state_len    = r.u64();
+        const size_t hn = (size_t) (r.p - buf.data());
+        if (r.u32() != crc32_of(buf.data(), hn)) {
+            throw error("its head is damaged");
+        }
+        const uint64_t head = (uint64_t) hn + 4;
+        if (c.state_len > size || body > size - c.state_len || head != size - c.state_len - body) {
+            throw error("its length differs from its head");
+        }
+        f.clear();
+        f.seekg((std::streamoff) head);
+        c.disk = size;
+    }
+
+    // c's bytes back from its file into RAM; the file is removed (read or not). Throws.
+    void unspill(kept_conv & c) {
+        namespace fs = std::filesystem;
+        const auto     t0 = std::chrono::steady_clock::now();
+        const fs::path p  = fs::u8path(c.file);
+        struct remove_at_end {
+            const fs::path & p;
+            ~remove_at_end() {
+                std::error_code ec;
+                fs::remove(p, ec);
+            }
+        } rm{ p };
+        std::error_code ec;
+        const uintmax_t size = fs::file_size(p, ec);
+        if (ec) {
+            throw error("its file is gone: " + c.file);
+        }
+        std::ifstream f(p, std::ios::binary);
+        if (!f) {
+            throw error("its file could not be opened: " + c.file);
+        }
+        kept_conv d;
+        dir_read_head(f, (uint64_t) size, d);
+        if (d.hist != c.hist) {
+            throw error("its file holds another conversation");
+        }
+        c.state.resize((size_t) d.state_len);
+        f.read((char *) c.state.data(), (std::streamsize) c.state.size());
+        c.pts = std::move(d.pts);
+        for (kept_point & k : c.pts) {
+            k.bytes.resize((size_t) k.len);
+            f.read((char *) k.bytes.data(), (std::streamsize) k.bytes.size());
+        }
+        if (!f) {
+            throw error("its file could not be read: " + c.file);
+        }
+        f.close();
+#if defined(__linux__)
+        if (const int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC); fd >= 0) {  // (out of the page cache, as written)
+            ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            ::close(fd);
+        }
+#endif
+        say(fmt("maya-nemochonk: slots: read a conversation of %zu tokens (%.1f MiB) from its file in %.0f ms",
+                c.hist.size(), mib((uint64_t) size),
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()));
+        c.file.clear();
+        c.disk = 0;
+    }
+
+    // At the start: the directory's files become the kept conversations (their bytes stay in the files; the
+    // backend checks them when one is taken back). A file of another key, damaged or cut short is removed.
+    void dir_load() {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path  d = fs::u8path(o.dir);
+        fs::create_directories(d, ec);
+        std::vector<fs::path> paths;
+        for (fs::directory_iterator it(d, ec), end; !ec && it != end; it.increment(ec)) {
+            paths.push_back(it->path());
+        }
+        std::vector<kept_conv> got;
+        size_t                 refused = 0;
+        for (const fs::path & p : paths) {
+            const std::string name = p.filename().string();
+            const auto ends = [&](const char * x) {
+                const size_t n = std::strlen(x);
+                return name.size() >= n && name.compare(name.size() - n, n, x) == 0;
+            };
+            if (name.rfind("nc-", 0) != 0) {
+                continue;
+            }
+            std::error_code ec2;
+            if (ends(".tmp")) {
+                fs::remove(p, ec2);  // a write cut short
+                continue;
+            }
+            if (!ends(".slot")) {
+                continue;
+            }
+            kept_conv c;
+            try {
+                const uintmax_t size = fs::file_size(p, ec2);
+                if (ec2) {
+                    throw error("its size is unknown");
+                }
+                std::ifstream f(p, std::ios::binary);
+                if (!f) {
+                    throw error("it could not be opened");
+                }
+                dir_read_head(f, (uint64_t) size, c);
+                c.file = p.string();
+            } catch (const std::exception & e) {
+                ++refused;
+                say("maya-nemochonk: slots: " + p.string() + " is not read (removed): " + e.what());
+                fs::remove(p, ec2);
+                continue;
+            }
+            got.push_back(std::move(c));
+        }
+        std::sort(got.begin(), got.end(), [](const kept_conv & a, const kept_conv & b) { return a.stamp < b.stamp; });
+        for (kept_conv & c : got) {
+            c.used   = ++tick;
+            c.pinned = false;
+            kept_b += c.bytes();
+            kept.push_back(std::move(c));
+        }
+        kept_limit(SIZE_MAX, 2);  // (the live conversation save() wrote is one of them)
+        live.clear();
+        say(fmt("maya-nemochonk: slots: %zu kept conversation%s (%.1f MiB) in ", kept.size(),
+                kept.size() == 1 ? "" : "s", mib(kept_b)) +
+            o.dir + (refused ? fmt(" (%zu refused)", refused) : std::string()));
+    }
+
     // --- conversations set aside -------------------------------------------------------------------------------
     void kept_erase(size_t i) {
+        if (!kept[i].file.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(std::filesystem::u8path(kept[i].file), ec);
+        }
         kept_b -= std::min(kept_b, kept[i].bytes());
         kept.erase(kept.begin() + (ptrdiff_t) i);
     }
@@ -386,14 +709,15 @@ struct convo::impl {
     // over); the least recently used given up first, the pinned ones last, never `newest`
     // (extra: more allowed, as when the file is read: save() writes the live conversation and a pinned one too)
     void kept_limit(size_t newest, size_t extra = 0) {
-        const size_t cap = (size_t) std::max(0, o.keep_max) + extra;
+        const size_t   cap    = (size_t) std::max(0, o.keep_max) + extra;
+        const uint64_t budget = o.dir.empty() ? o.keep_bytes : o.dir_bytes;
         for (;;) {
             size_t unpinned = 0;
             for (const kept_conv & c : kept) {
                 unpinned += c.pinned ? 0 : 1;
             }
             const bool too_many = unpinned > cap || kept.size() > cap + 1;
-            const bool too_big  = kept_b > o.keep_bytes && kept.size() > 1;
+            const bool too_big  = kept_b > budget && kept.size() > 1;
             if (!too_many && !too_big) {
                 return;
             }
@@ -450,8 +774,15 @@ struct convo::impl {
         }
         c.used   = ++tick;
         c.pinned = pinned;
-        say(fmt("maya-nemochonk: slots: set aside a conversation of %zu tokens (%.1f MiB, %zu restore points%s)",
-                c.hist.size(), mib(c.bytes()), c.pts.size(), c.pinned ? ", kept for its next turn" : ""));
+        if (!o.dir.empty() && !spill(c)) {
+            if (move) {
+                drop();
+            }
+            return;
+        }
+        say(fmt("maya-nemochonk: slots: set aside a conversation of %zu tokens (%.1f MiB, %zu restore points%s%s)",
+                c.hist.size(), mib(c.bytes()), c.pts.size(), c.pinned ? ", kept for its next turn" : "",
+                c.file.empty() ? "" : ", in its file"));
         kept_b += c.bytes();
         kept.push_back(std::move(c));
         kept_limit(kept.size() - 1);
@@ -469,6 +800,9 @@ struct convo::impl {
     void take_back(kept_conv c) {
         free_all_points();
         try {
+            if (!c.file.empty()) {
+                unspill(c);
+            }
             be.seq_read(get_seq(), c.state.data(), c.state.size());
             if (be.seq_len(seq) != (int64_t) c.hist.size()) {
                 throw error(fmt("it holds %lld inputs, its history %zu", (long long) be.seq_len(seq), c.hist.size()));
@@ -558,8 +892,13 @@ struct convo::impl {
                 pinned = false;  // PAUSE keep's follow-up: it goes on past the root (a prompt that only shares the
                                  // root is another conversation, and the pinned one is set aside below)
             }
+            // with MAYA_NC_SLOT_DIR a copy is a file written: a branch that differs only in its tail (the last turn's
+            // reasoning a next turn leaves out) is not worth one; another conversation that shares a prefix (the
+            // system prompt) differs in at least a quarter of it
+            const int64_t diff = (int64_t) live.size() - r_live;
+            const bool    tail = !o.dir.empty() && r_live > 0 && diff * 4 < (int64_t) live.size();
             if (keep_on && r_live < (int64_t) live.size() &&
-                (pinned || ((int64_t) live.size() - r_live >= o.keep_min && o.keep_max > 0))) {
+                (pinned || (diff >= o.keep_min && o.keep_max > 0 && !tail))) {
                 set_aside(r_live == 0);  // a copy, unless nothing of it is reused
                 pinned = false;          // (the copy holds the pin)
                 r_live = reach(live, live_positions(), ids, &at_live, picture_reuse_cap(live_pics, pics));
@@ -963,6 +1302,29 @@ struct convo::impl {
             say("maya-nemochonk: slots: the conversation is steered: nothing is written to the file");
             return;
         }
+        if (!o.dir.empty()) {  // the kept ones are in their files already: the live one joins them
+            if (!live.empty() && seq >= 0 && (int64_t) live.size() >= o.keep_min) {
+                kept_conv c;
+                try {
+                    c.hist = live;
+                    c.pics = filter_pics_before(live_pics, (int64_t) live.size());
+                    be.seq_write(seq, c.state);
+                    for (const point & p : pts) {
+                        kept_point k;
+                        k.pos  = p.pos;
+                        k.root = p.root;
+                        be.rp_write(p.id, k.bytes);
+                        c.pts.push_back(std::move(k));
+                    }
+                } catch (const std::exception & e) {
+                    say(std::string("maya-nemochonk: slots: the live conversation could not be written: ") + e.what());
+                    return;
+                }
+                c.used = ++tick;
+                spill(c);
+            }
+            return;
+        }
         std::vector<kept_conv> all;
         if (!live.empty() && seq >= 0 && live_pics.empty()) {
             kept_conv c;
@@ -1059,6 +1421,10 @@ struct convo::impl {
 
     void load() {
         if (o.file.empty() || !io) {
+            return;
+        }
+        if (!o.dir.empty()) {
+            dir_load();
             return;
         }
         const std::filesystem::path p = path();

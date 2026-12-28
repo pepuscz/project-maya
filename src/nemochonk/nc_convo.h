@@ -49,6 +49,10 @@ struct convo_options {
     std::string file;                     // the kept conversations' file ("" : none)
     std::string key;                      // the identity a file must carry
     uint64_t file_bytes    = UINT64_MAX;  // the most the file may hold
+    std::string dir;                      // MAYA_NC_SLOT_DIR: each kept conversation in its own file there, none in
+                                          // RAM; they stay across starts ("" : RAM and `file`)
+    uint64_t dir_bytes     = UINT64_MAX;  // what those files may hold together
+    uint64_t dir_floor     = 8ull << 30;  // the free space a write must leave on that drive
     std::string live_file;                // MAYA_NC_LIVE_FILE: the live conversation alone, streamed ("" : none)
     std::string live_key;                 // the identity that file must carry
 };

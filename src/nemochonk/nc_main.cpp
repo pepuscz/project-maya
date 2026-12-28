@@ -1188,6 +1188,10 @@ int run(int argc, char ** argv) {
     const int64_t  file_mib = env_i64_alias("MAYA_NC_SLOT_FILE_MIB", "MAYA_Q4_SLOT_FILE_MIB", 1, INT64_C(1) << 40, 16384);
     const int64_t  watchdog = env_i64("MAYA_Q4_WATCHDOG_S", 0, 7 * 86400, 1800);
     const char *   file_env = env_str_alias("MAYA_NC_SLOT_FILE", "MAYA_Q4_SLOT_FILE");
+    // MAYA_NC_SLOT_DIR=DIR: each kept conversation in its own file in DIR (none in RAM; they stay across starts),
+    // MAYA_NC_SLOT_DIR_MIB what those files may hold together (default 32768)
+    const char *   dir_env  = std::getenv("MAYA_NC_SLOT_DIR");
+    const int64_t  dir_mib  = env_i64("MAYA_NC_SLOT_DIR_MIB", 1, INT64_C(1) << 40, 32768);
     const std::string keep_file = file_env ? std::string(file_env) : a.model + ".ncslots";
 
     nc::serve_options so;
@@ -1220,6 +1224,10 @@ int run(int argc, char ** argv) {
     if (keep_on) {
         so.keep_file = keep_file;
         so.keep_file_bytes = (uint64_t) file_mib << 20;
+        if (dir_env && *dir_env) {
+            so.keep_dir       = dir_env;
+            so.keep_dir_bytes = (uint64_t) dir_mib << 20;
+        }
         so.keep_key = strf("maya-nemochonk %s|%s|%s|kv %s", nc::engine_version(), a.model.c_str(),
                            hp.arch.c_str(), bi.kv_type.c_str());
     }
@@ -1265,6 +1273,10 @@ int run(int argc, char ** argv) {
                  "MAYA_NC_SLOT_MIB=%lld MAYA_NC_SLOT_FILE=%s MAYA_NC_SLOT_FILE_MIB=%lld (state_io=%d)",
                  keep_cap, (long long) keep_min, (long long) keep_mib, keep_file.c_str(),
                  (long long) file_mib, be->state_io() ? 1 : 0));
+        if (dir_env && *dir_env) {
+            say(strf("maya-nemochonk: env MAYA_NC_SLOT_DIR=%s MAYA_NC_SLOT_DIR_MIB=%lld: kept conversations as files "
+                     "there, none in RAM", dir_env, (long long) dir_mib));
+        }
     }
     try {
         nc::serve_session s(*be, so, std::cin, std::cout, std::cerr);

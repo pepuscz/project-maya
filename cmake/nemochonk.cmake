@@ -402,6 +402,12 @@ if(MAYA_NEMOCHONK)
     set_target_properties(nc_test_vision_prefix PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
   endif()
 
+  if(EXISTS "${_nc_root}/tests/nemochonk/test_slot_dir.cpp")
+    add_executable(nc_test_slot_dir "${_nc_root}/tests/nemochonk/test_slot_dir.cpp")
+    target_link_libraries(nc_test_slot_dir PRIVATE nc_core)
+    set_target_properties(nc_test_slot_dir PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+  endif()
+
   if(EXISTS "${_nc_root}/tests/nemochonk/test_tp_mtp_logits.cpp")
     add_executable(nc_test_tp_mtp_logits "${_nc_root}/tests/nemochonk/test_tp_mtp_logits.cpp")
     target_compile_definitions(nc_test_tp_mtp_logits PRIVATE NC_REPO_ROOT="${_nc_root}")

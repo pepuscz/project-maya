@@ -1488,6 +1488,8 @@ struct serve_session::impl {
         c.file          = keep_file ? o.keep_file : std::string();
         c.key           = keep_file ? o.keep_key : std::string();
         c.file_bytes    = o.keep_file_bytes;
+        c.dir           = keep_file ? o.keep_dir : std::string();
+        c.dir_bytes     = o.keep_dir_bytes;
         c.live_file     = keep_file ? o.live_file : std::string();
         c.live_key      = keep_file ? o.live_key : std::string();
         return c;
