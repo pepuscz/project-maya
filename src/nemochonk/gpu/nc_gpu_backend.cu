@@ -36636,7 +36636,7 @@ class cuda_backend final : public backend {
         static const int warm_mode = [] {
             const char * v = std::getenv("MAYA_NC_SSD_KEEP_WARM");
             const int m = v != nullptr ? std::atoi(v) : 0;
-            return (m == 1 || m == 2) ? m : 0;
+            return (m == 1 || m == 2 || m == 3) ? m : 0;
         }();
         const bool warm = warm_mode != 0 && !pick.empty();
         std::fprintf(stderr, "maya-nemochonk: NVMe keep set: %zu experts, %.1f GiB of %.1f GiB (MemAvailable %.1f GiB)"
@@ -36650,10 +36650,12 @@ class cuda_backend final : public backend {
             for (size_t i : pick) {   // (hottest first)
                 const LayerGpu & l = *cand_l[i];
                 const uint32_t e = cand[i].eid;
-                rs.push_back({l.up_df, l.up_file_off + (uint64_t) e * l.up_stride, (uint64_t) l.up_stride});
-                rs.push_back({l.dn_df, l.dn_file_off + (uint64_t) e * l.dn_stride, (uint64_t) l.dn_stride});
+                rs.push_back({l.up_df, l.up_file_off + (uint64_t) e * l.up_stride, (uint64_t) l.up_stride,
+                              l.h_up_src != nullptr ? l.h_up_src + (size_t) e * l.up_stride : nullptr});
+                rs.push_back({l.dn_df, l.dn_file_off + (uint64_t) e * l.dn_stride, (uint64_t) l.dn_stride,
+                              l.h_dn_src != nullptr ? l.h_dn_src + (size_t) e * l.dn_stride : nullptr});
             }
-            ssd_keep_warm_.start(std::move(rs), margin, 100, 1u << 20, warm_mode == 2 ? 2000 : 0);
+            ssd_keep_warm_.start(std::move(rs), margin, 100, 1u << 20, warm_mode == 2 ? 2000 : 0, warm_mode == 3);
         }
     }
 

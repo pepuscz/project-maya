@@ -1122,6 +1122,7 @@ class KeepWarmer {
         DirectFile * df  = nullptr;
         uint64_t     off = 0;
         uint64_t     n   = 0;
+        const uint8_t * map = nullptr;   // (MAYA_NC_SSD_KEEP_WARM=3) the range in the file's mapping, or null
     };
     KeepWarmer() = default;
     KeepWarmer(const KeepWarmer &) = delete;
@@ -1131,10 +1132,14 @@ class KeepWarmer {
     // again (MAYA_NC_SSD_KEEP_WARM=2): after the list, the thread keeps going over it every again_ms - each piece as
     // POSIX_FADV_WILLNEED (the kernel reads only the pages the cache lost; nothing is copied), under the same quiet-
     // drive and MemAvailable rules - so the set comes back after a long prompt's memory peak pushed it out
+    // lock (MAYA_NC_SSD_KEEP_WARM=3): after the list, each range's pages are locked in its mapping (mlock), so no
+    // memory peak of a later request pushes the set out of the page cache; a range is locked only while MemAvailable
+    // stays above the floor, and the locks go with stop()
     void start(std::vector<Range> && rs, uint64_t floor, int quiet_ms = 100, size_t warm_piece = 1u << 20,
-               int again_ms = 0) {
+               int again_ms = 0, bool lock = false) {
         stop();
         again_ms_ = again_ms;
+        lock_ = lock;
         stop_.store(false, std::memory_order_relaxed);
         done_.store(false, std::memory_order_relaxed);
         rs_ = std::move(rs);
@@ -1146,6 +1151,10 @@ class KeepWarmer {
     void stop() {
         stop_.store(true, std::memory_order_relaxed);
         if (th_.joinable()) { th_.join(); }
+#if defined(__linux__)
+        for (const auto & lk : locked_) { (void) ::munlock(lk.first, lk.second); }
+#endif
+        locked_.clear();
     }
     bool done() const { return done_.load(std::memory_order_relaxed); }
     // why it ended: 0 still running / the list read, 1 MemAvailable below the floor, 2 a read failed, 3 stopped
@@ -1187,6 +1196,30 @@ class KeepWarmer {
             }
             if (why != 0) { break; }
         }
+        // MAYA_NC_SSD_KEEP_WARM=3: lock the list's pages in place (whole pages inside each range's mapping)
+#if defined(__linux__)
+        if (lock_ && why == 0) {
+            uint64_t locked = 0, failed = 0;
+            const uintptr_t pg = (uintptr_t) ::sysconf(_SC_PAGESIZE);
+            for (const Range & r : rs_) {
+                if (stop_.load(std::memory_order_relaxed)) { why = 3; break; }
+                if (r.map == nullptr || r.n == 0) { continue; }
+                if (mem_available_bytes() < floor_) { why = 1; break; }
+                const uintptr_t a = (uintptr_t) r.map & ~(pg - 1u);
+                const uintptr_t b = ((uintptr_t) r.map + r.n + pg - 1u) & ~(pg - 1u);
+                if (::mlock((const void *) a, (size_t) (b - a)) == 0) {
+                    locked_.push_back({(void *) a, (size_t) (b - a)});
+                    locked += (uint64_t) (b - a);
+                } else {
+                    failed += r.n;
+                }
+            }
+            std::fprintf(stderr, "maya-nemochonk: NVMe keep set: %.1f GiB locked in the page cache (mlock)%s%s\n",
+                         (double) locked / (double) (1ull << 30),
+                         failed ? ", some ranges refused" : "", why == 1 ? ", stopped at the MemAvailable floor" : "");
+            if (why == 1) { why = 0; }
+        }
+#endif
         // MAYA_NC_SSD_KEEP_WARM=2: the list again and again, as advice (a memory floor only pauses it)
         while (again_ms_ > 0 && why != 2 && why != 3) {
             for (int s = 0; s < again_ms_ / 10 && !stop_.load(std::memory_order_relaxed); ++s) {
@@ -1219,6 +1252,8 @@ class KeepWarmer {
     }
 
     int                again_ms_ = 0;
+    bool               lock_ = false;
+    std::vector<std::pair<void *, size_t>> locked_;   // (written by the thread, read by stop() after the join)
     std::vector<Range> rs_;
     uint64_t           floor_ = 0;
     int64_t            quiet_ns_ = 0;
