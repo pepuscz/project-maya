@@ -9758,12 +9758,12 @@ __device__ __forceinline__ void kv_quantize_q8_warp(float v, int lane, bool acti
     }
 }
 
-__global__ void kv_store_kernel(uint8_t * __restrict__ dst_base, const float * __restrict__ src_base, int dim,
-                                int mode, int64_t pos0_imm, const int64_t * __restrict__ d_pos0 = nullptr,
-                                uint8_t * __restrict__ ram_base = nullptr, int64_t kv_res = 0, int T_batch = 1) {
-    const int t      = (int) blockIdx.y;
+// (one 32-lane block's part of kv_store_kernel: block b of row t)
+__device__ __forceinline__ void kv_store_block(int b, int t, uint8_t * __restrict__ dst_base,
+                                               const float * __restrict__ src_base, int dim, int mode,
+                                               int64_t pos0_imm, const int64_t * __restrict__ d_pos0,
+                                               uint8_t * __restrict__ ram_base, int64_t kv_res, int T_batch) {
     const int lane   = (int) (threadIdx.x & 31);
-    const int b      = (int) blockIdx.x;
     const int idx    = b * 32 + lane;
     const bool active = idx < dim;
     const float * src = src_base + (size_t) t * dim;
@@ -9827,6 +9827,31 @@ __global__ void kv_store_kernel(uint8_t * __restrict__ dst_base, const float * _
         uint8_t * blk1 = dst_ram  ? (dst_ram  + (size_t) b * 34u) : nullptr;
         kv_quantize_q8_warp(v, lane, active, blk0, blk1);
     }
+}
+
+__global__ void kv_store_kernel(uint8_t * __restrict__ dst_base, const float * __restrict__ src_base, int dim,
+                                int mode, int64_t pos0_imm, const int64_t * __restrict__ d_pos0 = nullptr,
+                                uint8_t * __restrict__ ram_base = nullptr, int64_t kv_res = 0, int T_batch = 1) {
+    kv_store_block((int) blockIdx.x, (int) blockIdx.y, dst_base, src_base, dim, mode, pos0_imm, d_pos0, ram_base,
+                   kv_res, T_batch);
+}
+
+// MAYA_NC_KV_STORE_ONE: the key, value and indexer-key stores of a block in one launch - blocks [0, g0) the keys,
+// [g0, g0 + g1) the values, the rest the indexer keys; each block does exactly what its kv_store_kernel block did
+struct KvStoreJob {
+    uint8_t *       dst;
+    const float *   src;
+    int             dim;
+    int             mode;
+    uint8_t *       ram;
+    int64_t         res;
+};
+__global__ void kv_store3_kernel(KvStoreJob j0, KvStoreJob j1, KvStoreJob j2, int g0, int g1, int64_t pos0_imm,
+                                 const int64_t * __restrict__ d_pos0, int T_batch) {
+    const int bx = (int) blockIdx.x;
+    const KvStoreJob & J = bx < g0 ? j0 : (bx < g0 + g1 ? j1 : j2);
+    const int b = bx < g0 ? bx : (bx < g0 + g1 ? bx - g0 : bx - g0 - g1);
+    kv_store_block(b, (int) blockIdx.y, J.dst, J.src, J.dim, J.mode, pos0_imm, d_pos0, J.ram, J.res, T_batch);
 }
 
 __global__ void kv_convert_f16_to_q8_kernel(const __half * __restrict__ src_f16, uint8_t * __restrict__ dst_q8,
@@ -29759,6 +29784,10 @@ class cuda_backend final : public backend {
     // stream sync of the request's read-back), and a kernel's writes to host memory are visible once it has finished:
     // the same ids, read at the same point.  Unset / 0: the device buffer and copy as before
     bool ssd_ahead_mapped_ = (env_flag("MAYA_NC_SSD_AHEAD_MAPPED") == 1);
+    // MAYA_NC_KV_STORE_ONE=1 (opt-in): a block's key, value and indexer-key stores (three kv_store_kernel launches) in
+    // one launch, kv_store3_kernel - each 32-lane block does exactly what it did, so the stored rows are bit-identical;
+    // two launches less a block (~27 a decode round on a card).  Unset / 0: three launches as before
+    bool kv_store_one_ = (env_flag("MAYA_NC_KV_STORE_ONE") == 1);
     // (allocates the pinned host ids buffer, mapped when MAYA_NC_SSD_AHEAD_MAPPED is on; *hd: its device view or nullptr)
     void ssd_ahead_alloc_host_ids(int32_t ** h, int32_t ** hd, size_t cap) {
         const unsigned fl = cudaHostAllocPortable | (ssd_ahead_mapped_ ? cudaHostAllocMapped : 0u);
@@ -42337,6 +42366,26 @@ class cuda_backend final : public backend {
         NCCK(cudaGetLastError());
     }
 
+    // a block's key, value and indexer-key stores: three kv_store_kernel launches, or one (MAYA_NC_KV_STORE_ONE)
+    void launch_kv_store3(SeqGpu::KvSt & kv, Workspace & w, int mode, int idx_mode, int64_t pos0, const int64_t * d_p,
+                          uint8_t * k_ram_w, uint8_t * v_ram_w, int64_t kv_res, int T, cudaStream_t st) {
+        const int     gk = grid_for((int) D_, 32), gv = grid_for((int) Vd_, 32), gi = grid_for((int) Id_, 32);
+        const int64_t ires = kv.hd_idx_k ? idx_res_ : 0;
+        if (kv_store_one_) {
+            const KvStoreJob jk{ kv.k, w.k, (int) D_, mode, k_ram_w, kv_res };
+            const KvStoreJob jv{ kv.v, w.v, (int) Vd_, mode, v_ram_w, kv_res };
+            const KvStoreJob ji{ kv.idx_k, w.idx_k_norm, (int) Id_, idx_mode, kv.hd_idx_k, ires };
+            kv_store3_kernel<<<dim3((unsigned) (gk + gv + gi), (unsigned) T, 1), 32, 0, st>>>(jk, jv, ji, gk, gv, pos0,
+                                                                                                d_p, T);
+            return;
+        }
+        kv_store_kernel<<<dim3((unsigned) gk, (unsigned) T, 1), 32, 0, st>>>(kv.k, w.k, (int) D_, mode, pos0, d_p,
+                                                                              k_ram_w, kv_res, T);
+        kv_store_kernel<<<dim3((unsigned) gv, (unsigned) T, 1), 32, 0, st>>>(kv.v, w.v, (int) Vd_, mode, pos0, d_p,
+                                                                              v_ram_w, kv_res, T);
+        kv_store_kernel<<<dim3((unsigned) gi, (unsigned) T, 1), 32, 0, st>>>(kv.idx_k, w.idx_k_norm, (int) Id_,
+                                                                              idx_mode, pos0, d_p, kv.hd_idx_k, ires, T);
+    }
     void run_sparse_attn_core(SeqGpu::KvSt & kv, Workspace & w, int H_loc, int64_t pos0, int T,
                               bool use_sel, bool use_d_pos0, cudaStream_t st, int kv_mode) {
         const int       mode     = kv_mode;
@@ -42731,12 +42780,7 @@ class cuda_backend final : public backend {
         uint8_t * k_ram_w = kv_stream_on_ ? kv.hd_k : nullptr;
         uint8_t * v_ram_w = kv_stream_on_ ? kv.hd_v : nullptr;
         const int64_t kv_res = kv_stream_on_ ? kv_res_ : 0;
-        kv_store_kernel<<<dim3((unsigned) grid_for((int) D_, 32), (unsigned) T, 1), 32, 0, st>>>(
-            kv.k, w.k, (int) D_, mode, pos0, d_p, k_ram_w, kv_res, T);
-        kv_store_kernel<<<dim3((unsigned) grid_for((int) Vd_, 32), (unsigned) T, 1), 32, 0, st>>>(
-            kv.v, w.v, (int) Vd_, mode, pos0, d_p, v_ram_w, kv_res, T);
-        kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), (unsigned) T, 1), 32, 0, st>>>(
-            kv.idx_k, w.idx_k_norm, (int) Id_, idx_mode, pos0, d_p, kv.hd_idx_k, kv.hd_idx_k ? idx_res_ : 0, T);
+        launch_kv_store3(kv, w, mode, idx_mode, pos0, d_p, k_ram_w, v_ram_w, kv_res, T, st);
         NCCK(cudaGetLastError());
         if (!use_d_pos0) { kv.n = pos0 + T; }
 
@@ -44076,12 +44120,7 @@ class cuda_backend final : public backend {
         uint8_t * k_ram_w = kv_stream_on_ ? kv.hd_k : nullptr;
         uint8_t * v_ram_w = kv_stream_on_ ? kv.hd_v : nullptr;
         const int64_t kv_res = kv_stream_on_ ? kv_res_ : 0;
-        kv_store_kernel<<<dim3((unsigned) grid_for((int) D_, 32), (unsigned) T, 1), 32, 0, st>>>(
-            kv.k, w.k, (int) D_, mode, pos0, d_p, k_ram_w, kv_res, T);
-        kv_store_kernel<<<dim3((unsigned) grid_for((int) Vd_, 32), (unsigned) T, 1), 32, 0, st>>>(
-            kv.v, w.v, (int) Vd_, mode, pos0, d_p, v_ram_w, kv_res, T);
-        kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), (unsigned) T, 1), 32, 0, st>>>(
-            kv.idx_k, w.idx_k_norm, (int) Id_, idx_mode, pos0, d_p, kv.hd_idx_k, kv.hd_idx_k ? idx_res_ : 0, T);
+        launch_kv_store3(kv, w, mode, idx_mode, pos0, d_p, k_ram_w, v_ram_w, kv_res, T, st);
         NCCK(cudaGetLastError());
         if (kv_only) { return; }
 
