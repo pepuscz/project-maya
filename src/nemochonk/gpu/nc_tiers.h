@@ -1128,8 +1128,13 @@ class KeepWarmer {
     KeepWarmer & operator=(const KeepWarmer &) = delete;
     ~KeepWarmer() { stop(); }
 
-    void start(std::vector<Range> && rs, uint64_t floor, int quiet_ms = 100, size_t warm_piece = 1u << 20) {
+    // again (MAYA_NC_SSD_KEEP_WARM=2): after the list, the thread keeps going over it every again_ms - each piece as
+    // POSIX_FADV_WILLNEED (the kernel reads only the pages the cache lost; nothing is copied), under the same quiet-
+    // drive and MemAvailable rules - so the set comes back after a long prompt's memory peak pushed it out
+    void start(std::vector<Range> && rs, uint64_t floor, int quiet_ms = 100, size_t warm_piece = 1u << 20,
+               int again_ms = 0) {
         stop();
+        again_ms_ = again_ms;
         stop_.store(false, std::memory_order_relaxed);
         done_.store(false, std::memory_order_relaxed);
         rs_ = std::move(rs);
@@ -1182,10 +1187,38 @@ class KeepWarmer {
             }
             if (why != 0) { break; }
         }
+        // MAYA_NC_SSD_KEEP_WARM=2: the list again and again, as advice (a memory floor only pauses it)
+        while (again_ms_ > 0 && why != 2 && why != 3) {
+            for (int s = 0; s < again_ms_ / 10 && !stop_.load(std::memory_order_relaxed); ++s) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            if (stop_.load(std::memory_order_relaxed)) { why = 3; break; }
+            why = 0;
+            for (const Range & r : rs_) {
+                if (r.df == nullptr || !r.df->is_open()) { continue; }
+                for (uint64_t o = 0; o < r.n && why == 0;) {
+                    for (;;) {
+                        if (stop_.load(std::memory_order_relaxed)) { why = 3; break; }
+                        const bool busy = KeepStats::active().load(std::memory_order_relaxed) > 0 ||
+                                          KeepStats::now_ns() - KeepStats::last_ns().load(std::memory_order_relaxed) < quiet_ns_;
+                        if (!busy) { break; }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    }
+                    if (why != 0) { break; }
+                    if (mem_available_bytes() < floor_) { why = 1; break; }
+                    const uint64_t n = std::min<uint64_t>(piece_ * 16u, r.n - o);
+                    r.df->advise_willneed(r.off + o, n);
+                    o += n;
+                }
+                if (why != 0) { break; }
+            }
+            if (why == 1) { why = 0; }   // (below the floor: try again next time)
+        }
         why_.store(why, std::memory_order_relaxed);
         done_.store(true, std::memory_order_relaxed);
     }
 
+    int                again_ms_ = 0;
     std::vector<Range> rs_;
     uint64_t           floor_ = 0;
     int64_t            quiet_ns_ = 0;
