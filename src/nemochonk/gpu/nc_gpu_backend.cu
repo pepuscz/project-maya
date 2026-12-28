@@ -14090,6 +14090,72 @@ __global__ void router_topk_256_kernel(const float * __restrict__ logits, const 
     }
 }
 
+// MAYA_NC_TOPK_WARP: router_topk_256_kernel's selection with one wave of 32 lanes a row - each lane holds 16 of the
+// (up to 512) experts and keeps its own best; a pick is one shuffle reduction, no shared memory and no block barrier.
+// Same keys (the same sigmoid and bias expressions), the same order on (key, lower id first), the same running sum of
+// the picked weights in pick order and the same scale: the same ids and weights, bit for bit
+__global__ void __launch_bounds__(32) router_topk_warp_kernel(const float * __restrict__ logits,
+                                                              const float * __restrict__ bias, int n_exp, int k,
+                                                              int bias_logit, float scale, int32_t * __restrict__ ids,
+                                                              float * __restrict__ wts) {
+    nc_pdl_wait();
+    nc_pdl_trigger();
+    const int t    = (int) blockIdx.x;
+    const int lane = (int) threadIdx.x;
+    const float * lrow = logits + (size_t) t * n_exp;
+    int32_t *     irow = ids + (size_t) t * k;
+    float *       wrow = wts + (size_t) t * k;
+    float key[16], sg[16];
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int e = lane + 32 * j;
+        key[j] = -3.402823466e+38f;
+        sg[j]  = 0.0f;
+        if (e < n_exp) {
+            const float x = lrow[e];
+            const float s = x >= 0.0f ? 1.0f / (1.0f + expf(-x)) : expf(x) / (1.0f + expf(x));
+            float kk = (bias_logit ? x : s) + bias[e];
+            if (isnan(kk)) { kk = 3.402823466e+38f; }
+            key[j] = kk;
+            sg[j]  = s;
+        }
+    }
+    float sum = 0.0f;
+    for (int p = 0; p < k; ++p) {
+        // this lane's best: the largest key, the lowest id among equal keys (ids rise with j)
+        float   lk = -3.402823466e+38f, ls = 0.0f;
+        int32_t li = 0x7fffffff;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const int e = lane + 32 * j;
+            if (e < n_exp && (li == 0x7fffffff || key[j] > lk)) { lk = key[j]; li = e; ls = sg[j]; }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float   rk = __shfl_xor_sync(0xffffffffu, lk, off);
+            const int32_t ri = __shfl_xor_sync(0xffffffffu, li, off);
+            const float   rs = __shfl_xor_sync(0xffffffffu, ls, off);
+            if (ri != 0x7fffffff && (li == 0x7fffffff || rk > lk || (rk == lk && ri < li))) {
+                lk = rk; li = ri; ls = rs;
+            }
+        }
+        if (lane == 0) {
+            irow[p] = li;
+            wrow[p] = ls;
+            sum += ls;
+        }
+        if (li != 0x7fffffff && (li & 31) == lane) {
+            const int slot = li >> 5;
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) { if (j == slot) { key[j] = -3.402823466e+38f; } }
+        }
+    }
+    if (lane == 0) {
+        const float norm = sum > 0.0f ? (scale / sum) : 0.0f;
+        for (int j = 0; j < k; ++j) { wrow[j] *= norm; }
+    }
+}
+
 template <int MAX_SLOTS>
 __global__ void router_topk_kernel(const float * __restrict__ logits, const float * __restrict__ bias, int n_exp,
                                    int k, int bias_logit, float scale, int32_t * __restrict__ ids,
@@ -19896,6 +19962,22 @@ static int env_flag(const char * name) {
     if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0) { return 0; }
     if (std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0 || std::strcmp(v, "true") == 0) { return 1; }
     return -1;
+}
+
+// MAYA_NC_TOPK_WARP=1 (opt-in): the router's top-k as router_topk_warp_kernel (one wave a row) instead of
+// router_topk_256_kernel (256 threads, two block barriers a pick).  Bit-identical ids and weights.  Unset / 0: as before
+static void nc_router_topk_256(int T, cudaStream_t st, const float * logits, const float * bias, int n_exp, int k,
+                               int bias_logit, float scale, int32_t * ids, float * wts) {
+    static const bool warp_on = [] {
+        const bool on = env_flag("MAYA_NC_TOPK_WARP") == 1;
+        if (on) { std::fprintf(stderr, "maya-nemochonk: MAYA_NC_TOPK_WARP=1: router top-k one wave a row\n"); }
+        return on;
+    }();
+    if (warp_on && n_exp <= 512) {
+        router_topk_warp_kernel<<<T, 32, 0, st>>>(logits, bias, n_exp, k, bias_logit, scale, ids, wts);
+    } else {
+        router_topk_256_kernel<<<T, 256, 0, st>>>(logits, bias, n_exp, k, bias_logit, scale, ids, wts);
+    }
 }
 
 // MAYA_NC_SPARSE_ROWS=N (opt-in, 8..1024): a prompt step's sparse block scores, selects and attends N rows a
@@ -37411,7 +37493,7 @@ class cuda_backend final : public backend {
         launch_gemm(w, nx.ffn_gate_inp, w.shortcut, (int) E_, w.router_logits, (int) n_exp_, T,
                     has_prepped_bf16(w, w.shortcut, T, (int) E_), st);
         if (n_exp_ <= 512) {
-            router_topk_256_kernel<<<T, 256, 0, st>>>(w.router_logits, nx.router_bias_d, (int) n_exp_, kg,
+            nc_router_topk_256(T, st, w.router_logits, nx.router_bias_d, (int) n_exp_, kg,
                                                       m_.hp.router_bias_space == "logit" ? 1 : 0,
                                                       m_.hp.expert_weights_scale, g.ids_d, g.wts_d);
         } else {
@@ -37447,7 +37529,7 @@ class cuda_backend final : public backend {
                         launch_gemm(w, n2.ffn_gate_inp, w.shortcut, (int) E_, w.router_logits, (int) n_exp_, T,
                                     has_prepped_bf16(w, w.shortcut, T, (int) E_), st);
                         if (n_exp_ <= 512) {
-                            router_topk_256_kernel<<<T, 256, 0, st>>>(w.router_logits, n2.router_bias_d, (int) n_exp_,
+                            nc_router_topk_256(T, st, w.router_logits, n2.router_bias_d, (int) n_exp_,
                                                                       (int) k_, m_.hp.router_bias_space == "logit" ? 1 : 0,
                                                                       m_.hp.expert_weights_scale, g.ids_d2, g.wts_d2);
                         } else {
@@ -37501,7 +37583,7 @@ class cuda_backend final : public backend {
         launch_gemm(w, nx1.ffn_gate_inp, w.shortcut, (int) E_, w.router_logits, (int) n_exp_, T,
                     has_prepped_bf16(w, w.shortcut, T, (int) E_), d1.stream);
         if (n_exp_ <= 512) {
-            router_topk_256_kernel<<<T, 256, 0, d1.stream>>>(w.router_logits, nx1.router_bias_d, (int) n_exp_, kg,
+            nc_router_topk_256(T, d1.stream, w.router_logits, nx1.router_bias_d, (int) n_exp_, kg,
                                                              m_.hp.router_bias_space == "logit" ? 1 : 0,
                                                              m_.hp.expert_weights_scale, g.ids_d1, g.wts_d1);
         } else {
@@ -37909,7 +37991,7 @@ class cuda_backend final : public backend {
                         has_prepped_bf16(w, w.shortcut, T, (int) E_), st);
         }
         if (n_exp_ <= 512) {
-            router_topk_256_kernel<<<T, 256, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
+            nc_router_topk_256(T, st, w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
                                                       m_.hp.router_bias_space == "logit" ? 1 : 0,
                                                       m_.hp.expert_weights_scale, w.router_ids, w.router_wts);
         } else {
@@ -38165,7 +38247,7 @@ class cuda_backend final : public backend {
                         has_prepped_bf16(w, w.shortcut, T, (int) E_), st);
         }
         if (n_exp_ <= 512) {
-            router_topk_256_kernel<<<T, 256, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
+            nc_router_topk_256(T, st, w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
                                                       m_.hp.router_bias_space == "logit" ? 1 : 0,
                                                       m_.hp.expert_weights_scale, w.router_ids, w.router_wts);
         } else {
@@ -38441,7 +38523,7 @@ class cuda_backend final : public backend {
         launch_gemm(w, l.ffn_gate_inp, w.shortcut, (int) E_, w.router_logits, (int) n_exp_, T,
                     has_prepped_bf16(w, w.shortcut, T, (int) E_), st);
         if (n_exp_ <= 512) {
-            router_topk_256_kernel<<<T, 256, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
+            nc_router_topk_256(T, st, w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
                                                       m_.hp.router_bias_space == "logit" ? 1 : 0,
                                                       m_.hp.expert_weights_scale, w.router_ids, w.router_wts);
         } else {
@@ -38564,7 +38646,7 @@ class cuda_backend final : public backend {
         }
 #endif
         if (n_exp_ <= 512) {
-            router_topk_256_kernel<<<T, 256, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
+            nc_router_topk_256(T, st, w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
                                                       m_.hp.router_bias_space == "logit" ? 1 : 0,
                                                       m_.hp.expert_weights_scale, w.ov_rids, w.ov_rwts);
         } else {
@@ -39271,7 +39353,7 @@ class cuda_backend final : public backend {
             launch_gemm(w, l.ffn_latent_down, w.shortcut, (int) E_, w.latent, (int) L_, T, false, st);
         }
         if (n_exp_ <= 512) {
-            router_topk_256_kernel<<<T, 256, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
+            nc_router_topk_256(T, st, w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
                                                       m_.hp.router_bias_space == "logit" ? 1 : 0,
                                                       m_.hp.expert_weights_scale, w.router_ids, w.router_wts);
         } else {
@@ -39914,7 +39996,7 @@ class cuda_backend final : public backend {
             launch_gemm(w, l.ffn_latent_down, w.shortcut, (int) E_, w.ov_latent, (int) L_, T, false, st);
         }
         if (n_exp_ <= 512) {
-            router_topk_256_kernel<<<T, 256, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
+            nc_router_topk_256(T, st, w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
                                                       m_.hp.router_bias_space == "logit" ? 1 : 0,
                                                       m_.hp.expert_weights_scale, w.ov_rids, w.ov_rwts);
         } else {
@@ -40391,7 +40473,7 @@ class cuda_backend final : public backend {
                             std::string(type_name(l.ffn_down_exps.type)) + ")");
             }
             if (n_exp_ <= 512) {
-                router_topk_256_kernel<<<T, 256, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
+                nc_router_topk_256(T, st, w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
                                                           m_.hp.router_bias_space == "logit" ? 1 : 0,
                                                           m_.hp.expert_weights_scale, w.router_ids, w.router_wts);
             } else {
@@ -43990,7 +44072,7 @@ class cuda_backend final : public backend {
             launch_gemm(w, l.ffn_gate_inp, w.shortcut, (int) E_, w.router_logits, (int) n_exp_, T, false, st);
         }
         if (n_exp_ <= 512) {
-            router_topk_256_kernel<<<T, 256, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
+            nc_router_topk_256(T, st, w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
                                                       m_.hp.router_bias_space == "logit" ? 1 : 0,
                                                       m_.hp.expert_weights_scale, w.router_ids, w.router_wts);
         } else {
@@ -44333,7 +44415,7 @@ class cuda_backend final : public backend {
                         has_prepped_bf16(w, w.shortcut, T, (int) E_), st);
         }
         if (n_exp_ <= 512) {
-            router_topk_256_kernel<<<T, 256, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
+            nc_router_topk_256(T, st, w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
                                                       m_.hp.router_bias_space == "logit" ? 1 : 0,
                                                       m_.hp.expert_weights_scale, w.router_ids, w.router_wts);
         } else {
