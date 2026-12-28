@@ -2375,14 +2375,15 @@ void bench_win() {
 
 // --bench-mv: one decode token's dense GEMVs at DeepSeek-V4.1's geometry, 6-bit (K2 12, mul1) as the 3.5 bpw pack's
 // attention and shared expert: us a call, the trellis read rate, and a checksum of the outputs' bits (equal before and
-// after a kernel change that keeps the bits)
+// after a kernel change that keeps the bits).  BENCH_MV_K2: another K2 (e.g. 10, NemoChonk's 5 bpw dense)
 void bench_mv() {
     struct Shape { const char* name; int k, n, per_tok; };
     const Shape shapes[] = {{"wq_a", 5120, 1280, 1},   {"wq_b", 1280, 32768, 1}, {"wkv", 5120, 512, 1},
                             {"wo_a", 4096, 1024, 8},   {"wo_b", 8192, 5120, 1},  {"sh_w1", 5120, 2304, 2},
                             {"sh_w2", 2304, 5120, 1}};
     const char* only = std::getenv("BENCH_MV_ONLY");
-    const int k2 = 12, cb = 2, iters = std::getenv("BENCH_MV_ITERS") ? std::atoi(std::getenv("BENCH_MV_ITERS")) : 100;
+    const int k2 = std::getenv("BENCH_MV_K2") ? std::atoi(std::getenv("BENCH_MV_K2")) : 12;   // (BENCH_MV_K2: another width)
+    const int cb = 2, iters = std::getenv("BENCH_MV_ITERS") ? std::atoi(std::getenv("BENCH_MV_ITERS")) : 100;
     double tot_us = 0;
     for (const Shape& s : shapes) {
         if (only != nullptr && std::string(only) != s.name) continue;
