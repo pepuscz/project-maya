@@ -5930,6 +5930,7 @@ class Service:
         keep = blocked.pop("_keep", None)           # (ids, thinks, seen): the answer may not end the turn short
         think_resume = (sampling or {}).get("_think_resume")   # (ids, thinks): a quoted marker inside the thinking
         think_restarts = 0                          # times the thinking was resumed in this answer
+        nc_off_closed = False                       # NemoChonk, thinking off: its reasoning closed at its EOS
         said = []                                   # this engine call's text for the user (stops_short)
         reason_said = []                            # its reasoning's text (a call the model wrote in it, salvaged below)
         join = None                                 # after a keep: the paragraph break before the continuation (#921)
@@ -6261,6 +6262,31 @@ class Service:
                             # as the server's (the thinking continues; the answer's own markers still end the turn, the
                             # answer's)
                             if t not in self.eos_ids:
+                                continue
+                            if think_resume is None and is_nc and not thinking and not nc_off_closed and \
+                                    self.think_end_id is not None:
+                                # NemoChonk with thinking off runs at reasoning_effort "low" and still opens [THINK]:
+                                # on a short prompt it can write its answer inside it and end the turn there, with no
+                                # [/THINK] ("...Should comply.READY</s>"), and the turn came back as THINK_STOP_NOTE.
+                                # Once, the reasoning is closed at that EOS with the model's own [/THINK] in the
+                                # prompt and the answer follows (as the last restart below does)
+                                nc_off_closed = True
+                                print("[maya] NemoChonk ended the turn inside its reasoning with thinking off: the "
+                                      "reasoning is closed there and the answer follows", flush=True)
+                                for ev in parser.close_reasoning():
+                                    answered = answered or ev.kind != "reasoning"
+                                    yield "event", ev
+                                if parser.token_only_end:
+                                    yield THINK_CLOSED, n
+                                sampling = {k: v for k, v in (sampling or {}).items()
+                                            if k not in ("_think_budget", "_think_soft", "_think_end", "_think_stops",
+                                                         "_think_nc")}
+                                seg["next"] = list(seg["prompt"]) + seg["ids"] + [self.think_end_id]
+                                parser, detok, held, said[:] = new_parser(False), Detokenizer(self.tok), "", []
+                                in_think = False
+                                for t2 in gen:
+                                    if t2 is SEGMENT:
+                                        break
                                 continue
                             if think_resume is None or think_restarts >= THINK_RESTARTS:
                                 finish = "stop"

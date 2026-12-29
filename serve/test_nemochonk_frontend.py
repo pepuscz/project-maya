@@ -421,6 +421,43 @@ class TestNemoChonkFrontend(unittest.TestCase):
                 self.assertEqual([(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"],
                                  [("ping", {"x": 1})])
 
+    def test_service_nothink_eos_inside_reasoning_closes_it_and_answers(self):
+        # Thinking off runs NemoChonk at reasoning_effort="low"; on a short prompt it can write its answer inside the
+        # [THINK] block and end the turn there with </s> and no [/THINK] ("...Should comply.READY</s>"): the turn
+        # came back as THINK_STOP_NOTE.  The server closes the reasoning at that EOS once and the answer follows.
+        sp = self.tok.special_tokens
+        think = [sp["[THINK]"]] + self.tok.encode("I need respond exactly READY. Should comply.READY")
+        for cap in (16, 256, None):
+            with self.subTest(cap=cap):
+                eng = BudgetMockEng(think, self.tok.encode("READY"), think_end_id=sp["[/THINK]"], eos_id=sp["</s>"])
+                svc = Service(eng, self.tok, self.tpl, model_name="nemochonk-nano-95b")
+                m, t, kw = openai_to_messages({"messages": [{"role": "user", "content": "Reply with exactly READY."}],
+                                               "chat_template_kwargs": {"enable_thinking": False}}, nemochonk=True)
+                ids, thinking, mnew = svc.prepare(m, t, kw, cap)
+                self.assertFalse(thinking)
+                smp = {"max_tokens": cap} if cap else {}
+                items = list(svc.run(ids, thinking, t, mnew, smp, cancel=threading.Event()))
+                evs = [v for k, v in items if k == "event"]
+                content = "".join(e.text for e in evs if e.kind == "content")
+                self.assertEqual(content, "READY")
+                self.assertEqual(len(eng.calls), 2)
+                self.assertEqual(eng.calls[1][0][-1], sp["[/THINK]"])
+                self.assertEqual([v for k, v in items if k == "done"][-1]["finish"], "stop")
+
+    def test_service_nothink_close_once_then_note(self):
+        # A model that ends inside its reasoning again after the close gets the note, not a loop.
+        sp = self.tok.special_tokens
+        think = [sp["[THINK]"]] + self.tok.encode("thinking only")
+        eng = BudgetMockEng(think, [sp["[THINK]"]] + self.tok.encode("again"), think_end_id=sp["[/THINK]"],
+                            eos_id=sp["</s>"])
+        svc = Service(eng, self.tok, self.tpl, model_name="nemochonk-nano-95b")
+        m, t, kw = openai_to_messages({"messages": [{"role": "user", "content": "hi"}],
+                                       "chat_template_kwargs": {"enable_thinking": False}}, nemochonk=True)
+        ids, thinking, mnew = svc.prepare(m, t, kw, 256)
+        items = list(svc.run(ids, thinking, t, mnew, {"max_tokens": 256}, cancel=threading.Event()))
+        self.assertLessEqual(len(eng.calls), 2)
+        self.assertEqual([v for k, v in items if k == "done"][-1]["finish"], "stop")
+
     def test_anthropic_tool_result_with_image_preserved(self):
         req = {
             "messages": [
