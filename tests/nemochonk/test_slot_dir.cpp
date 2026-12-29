@@ -122,6 +122,12 @@ size_t slot_files(const fs::path & d) {
     return n;
 }
 
+// (files are written off the request path: wait for them first)
+size_t settled_files(nc::convo & cv, const fs::path & d) {
+    cv.settle();
+    return slot_files(d);
+}
+
 int64_t run_turn(nc::convo & cv, mock_backend & be, const std::vector<int32_t> & ids) {
     std::vector<int64_t> snaps;
     const int64_t        reused = cv.prepare(ids, nc::convo_marks(), snaps, false, {});
@@ -174,7 +180,7 @@ void test_slot_dir() {
         const auto   a = conv(1000, 40), b = conv(2000, 40);
         check(run_turn(cv, be, a) == 0, "A read from 0");
         check(run_turn(cv, be, b) == 0, "B read from 0");
-        check(cv.kept() == 1 && slot_files(d) == 1, "A set aside to one file");
+        check(cv.kept() == 1 && settled_files(cv, d) == 1, "A set aside to one file");
         // the same turns with the kept ones in RAM: what is reused must not differ
         int64_t ram = -1;
         {
@@ -190,14 +196,14 @@ void test_slot_dir() {
         const int64_t got = run_turn(cv, be, more(a, 5));
         std::cerr << "A back: dir " << got << ", RAM " << ram << "\n";
         check(got == ram && got >= 30, "A taken back from its file as from RAM");
-        check(cv.kept() == 1 && slot_files(d) == 1, "A's file gone, B's written");
+        check(cv.kept() == 1 && settled_files(cv, d) == 1, "A's file gone, B's written");
         for (int k = 0; k < 6; ++k) {
             check(run_turn(cv, be, conv(3000 + 100 * k, 30)) == 0, "C.. read from 0");
         }
         check(cv.kept() == 5, "five kept (the cap)");
-        check(slot_files(d) == cv.kept(), "a file for each kept one and no more");
+        check(settled_files(cv, d) == cv.kept(), "a file for each kept one and no more");
         cv.save();
-        check(slot_files(d) == 6, "save(): the live one joins the five");
+        check(settled_files(cv, d) == 6, "save(): the live one joins the five");
     }
     {
         mock_backend be;
@@ -209,7 +215,7 @@ void test_slot_dir() {
         std::cerr << "after the start: " << r1 << ", " << r2 << "\n";
         check(r1 >= 30, "the last live one taken back after the start");
         check(r2 >= 30, "an older kept one taken back after the start");
-        check(slot_files(d) == cv.kept(), "files follow the kept list after the start");
+        check(settled_files(cv, d) == cv.kept(), "files follow the kept list after the start");
     }
     {
         std::ofstream(d / "nc-1-1.slot", std::ios::binary) << "junk";
@@ -219,13 +225,13 @@ void test_slot_dir() {
         nc::convo    cv(be, opts(d, key), [](const std::string &) {});
         cv.load();
         check(cv.kept() == before - 1, "a damaged file is not kept");
-        check(slot_files(d) == before - 1 && !fs::exists(d / "nc-2-2.slot.tmp"), "damaged and cut-short files removed");
+        check(settled_files(cv, d) == before - 1 && !fs::exists(d / "nc-2-2.slot.tmp"), "damaged and cut-short files removed");
     }
     {
         mock_backend be;
         nc::convo    cv(be, opts(d, key + " other"), [](const std::string &) {});
         cv.load();
-        check(cv.kept() == 0 && slot_files(d) == 0, "another key's files removed");
+        check(cv.kept() == 0 && settled_files(cv, d) == 0, "another key's files removed");
     }
     fs::remove_all(d);
 }
@@ -242,11 +248,11 @@ void test_slot_dir_tail() {
     std::vector<int32_t> a2(a.begin(), a.begin() + 85);  // the last 15 left out (the reasoning), a new turn after
     a2 = more(a2, 20);
     check(run_turn(cv, be, a2) >= 80, "the next turn reuses the shared part");
-    check(cv.kept() == 0 && slot_files(d) == 0, "a tail-only branch is not written");
+    check(cv.kept() == 0 && settled_files(cv, d) == 0, "a tail-only branch is not written");
     std::vector<int32_t> b(a2.begin(), a2.begin() + 10);  // the same system prompt, another conversation
     for (int i = 0; i < 90; ++i) { b.push_back(5000 + i); }
     run_turn(cv, be, b);
-    check(cv.kept() == 1 && slot_files(d) == 1, "another conversation sharing the system prompt is written");
+    check(cv.kept() == 1 && settled_files(cv, d) == 1, "another conversation sharing the system prompt is written");
     fs::remove_all(d);
 }
 

@@ -15,6 +15,11 @@
 #include <system_error>
 #include <utility>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <thread>
 #if defined(__unix__) || defined(__APPLE__)
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -153,6 +158,18 @@ struct convo::impl {
         std::vector<uint8_t> bytes;
         uint64_t             len  = 0;  // (in a file: the bytes' length, the bytes themselves not in RAM)
     };
+    // MAYA_NC_SLOT_DIR: one conversation's file, written by the writer thread after the request that set it aside
+    // goes on (its bytes are in RAM only until the file is written)
+    struct dir_job {
+        std::string                       path;
+        std::vector<uint8_t>              head, state;
+        std::vector<std::vector<uint8_t>> pts;
+        uint64_t                          total  = 0;
+        int                               st     = 0;  // 0 waiting, 1 being written, 2 written (or failed), 3 not wanted
+        bool                              ok     = false;
+        double                            ms     = 0;
+    };
+
     struct kept_conv {
         std::vector<int32_t>      hist;
         std::vector<picture_mark> pics;
@@ -164,6 +181,7 @@ struct convo::impl {
         uint64_t                  disk      = 0;   // that file's length
         uint64_t                  state_len = 0;   // (in a file: the state's length)
         uint64_t                  stamp     = 0;   // when it was set aside (wall clock, ns): the order across starts
+        std::shared_ptr<dir_job>  job;             // its file's write, until reap() sees it done
 
         uint64_t bytes() const {
             if (!file.empty()) {
@@ -198,6 +216,13 @@ struct convo::impl {
     std::vector<kept_conv> kept;
     uint64_t               kept_b = 0;   // what they hold: in RAM, or in their files with MAYA_NC_SLOT_DIR
     uint32_t               dir_serial = 0;
+    // the writer thread (MAYA_NC_SLOT_DIR): files are written off the request path
+    std::mutex                           wm;
+    std::condition_variable              wcv;
+    std::deque<std::shared_ptr<dir_job>> wq;
+    std::thread                          wt;
+    bool                                 wstop = false;
+    bool                                 wbusy = false;
     // the steering setting the live and kept conversations were read with (set_steer); 0 = none
     uint32_t steer_key  = 0;
     bool     steer_seen = false;
@@ -205,6 +230,17 @@ struct convo::impl {
     impl(backend & b, const convo_options & opt, log_fn l) : be(b), o(opt), log(std::move(l)) {
         io       = be.state_io();
         fallback = std::max<uint64_t>(1, be.memory().state_per_seq);
+    }
+
+    ~impl() {
+        if (wt.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(wm);
+                wstop = true;
+            }
+            wcv.notify_all();
+            wt.join();
+        }
     }
 
     void say(const std::string & s) {
@@ -430,7 +466,6 @@ struct convo::impl {
     // nothing written (said why).
     bool spill(kept_conv & c) {
         namespace fs = std::filesystem;
-        const auto      t0 = std::chrono::steady_clock::now();
         std::error_code ec;
         const fs::path  d = fs::u8path(o.dir);
         fs::create_directories(d, ec);
@@ -441,7 +476,8 @@ struct convo::impl {
             total += k.bytes.size();
         }
         const fs::space_info sp = fs::space(d, ec);
-        if (ec || sp.available < total || sp.available - total < o.dir_floor) {
+        const uint64_t       due = pending_bytes();  // (files not written yet)
+        if (ec || sp.available < total + due || sp.available - total - due < o.dir_floor) {
             say(fmt("maya-nemochonk: slots: a conversation of %zu tokens (%.1f MiB) is not kept: ", c.hist.size(),
                     mib(total)) +
                 o.dir + fmt(" would keep less than %.0f MiB free", mib(o.dir_floor)));
@@ -449,62 +485,180 @@ struct convo::impl {
         }
         const fs::path p =
             d / fmt("nc-%020llu-%u.slot", (unsigned long long) c.stamp, (unsigned) (++dir_serial));
-        fs::path tmp = p;
-        tmp += ".tmp";
-        {
-            // written through, then dropped from the page cache: the cached experts stay where they are
-            const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-            bool      ok = fd >= 0;
-            const auto put = [&](const uint8_t * b, size_t n) {
-                while (ok && n > 0) {
-                    const ssize_t w = ::write(fd, b, std::min<size_t>(n, (size_t) 1 << 30));
-                    if (w < 0 && errno == EINTR) {
-                        continue;
-                    }
-                    ok = w > 0;
-                    b += ok ? w : 0;
-                    n -= ok ? (size_t) w : 0;
-                }
-            };
-            put(h.data(), h.size());
-            put(c.state.data(), c.state.size());
-            for (const kept_point & k : c.pts) {
-                put(k.bytes.data(), k.bytes.size());
-            }
-            if (fd >= 0) {
-#if defined(__linux__)
-                ok = ok && ::fdatasync(fd) == 0;
-                ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-#else
-                ok = ok && ::fsync(fd) == 0;
-#endif
-                ok = (::close(fd) == 0) && ok;
-            }
-            if (!ok) {
-                fs::remove(tmp, ec);
-                say("maya-nemochonk: slots: could not write a kept conversation to " + o.dir);
-                return false;
-            }
-        }
-        fs::rename(tmp, p, ec);
-        if (ec) {
-            std::error_code ec2;
-            fs::remove(tmp, ec2);
-            say("maya-nemochonk: slots: could not name a kept conversation's file in " + o.dir + ": " + ec.message());
-            return false;
-        }
+        auto j   = std::make_shared<dir_job>();
+        j->path  = p.string();
+        j->head  = std::move(h);
+        j->total = total;
+        c.state_len = c.state.size();
+        j->state    = std::move(c.state);
+        std::vector<uint8_t>().swap(c.state);
         for (kept_point & k : c.pts) {
             k.len = k.bytes.size();
+            j->pts.push_back(std::move(k.bytes));
             std::vector<uint8_t>().swap(k.bytes);
         }
-        c.state_len = c.state.size();
-        std::vector<uint8_t>().swap(c.state);
-        c.file = p.string();
+        c.file = j->path;
         c.disk = total;
-        say(fmt("maya-nemochonk: slots: wrote a conversation of %zu tokens (%.1f MiB) to its file in %.0f ms",
-                c.hist.size(), mib(total),
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()));
+        c.job  = j;
+        {
+            std::lock_guard<std::mutex> lk(wm);
+            if (!wt.joinable()) {
+                wt = std::thread([this] { writer_loop(); });
+            }
+            wq.push_back(j);
+        }
+        wcv.notify_all();
         return true;
+    }
+
+    // the bytes of files queued or being written
+    uint64_t pending_bytes() {
+        std::lock_guard<std::mutex> lk(wm);
+        uint64_t b = 0;
+        for (const kept_conv & c : kept) {
+            b += c.job && c.job->st < 2 ? c.job->total : 0;
+        }
+        return b;
+    }
+
+    // Writes j's file: through, then out of the page cache (the cached experts stay where they are). No log here
+    // (another thread): reap() says how it went.
+    static bool write_file(const dir_job & j) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path  p = fs::u8path(j.path);
+        fs::path        tmp = p;
+        tmp += ".tmp";
+        const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        bool      ok = fd >= 0;
+        const auto put = [&](const uint8_t * b, size_t n) {
+            while (ok && n > 0) {
+                const ssize_t w = ::write(fd, b, std::min<size_t>(n, (size_t) 1 << 30));
+                if (w < 0 && errno == EINTR) {
+                    continue;
+                }
+                ok = w > 0;
+                b += ok ? w : 0;
+                n -= ok ? (size_t) w : 0;
+            }
+        };
+        put(j.head.data(), j.head.size());
+        put(j.state.data(), j.state.size());
+        for (const std::vector<uint8_t> & b : j.pts) {
+            put(b.data(), b.size());
+        }
+        if (fd >= 0) {
+#if defined(__linux__)
+            ok = ok && ::fdatasync(fd) == 0;
+            ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#else
+            ok = ok && ::fsync(fd) == 0;
+#endif
+            ok = (::close(fd) == 0) && ok;
+        }
+        if (ok) {
+            fs::rename(tmp, p, ec);
+            ok = !ec;
+        }
+        if (!ok) {
+            std::error_code ec2;
+            fs::remove(tmp, ec2);
+        }
+        return ok;
+    }
+
+    void writer_loop() {
+        std::unique_lock<std::mutex> lk(wm);
+        for (;;) {
+            wcv.wait(lk, [&] { return wstop || !wq.empty(); });
+            if (wq.empty()) {
+                return;  // (stopped, nothing left)
+            }
+            std::shared_ptr<dir_job> j = wq.front();
+            wq.pop_front();
+            if (j->st == 3) {
+                wcv.notify_all();
+                continue;
+            }
+            j->st = 1;
+            wbusy = true;
+            lk.unlock();
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool ok = write_file(*j);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            std::vector<uint8_t>().swap(j->head);  // (its bytes leave RAM)
+            std::vector<uint8_t>().swap(j->state);
+            std::vector<std::vector<uint8_t>>().swap(j->pts);
+            lk.lock();
+            j->ok = ok;
+            j->ms = ms;
+            j->st = 2;
+            wbusy = false;
+            wcv.notify_all();
+        }
+    }
+
+    // Waits until every queued file is written (QUIT, tests).
+    void writer_drain() {
+        std::unique_lock<std::mutex> lk(wm);
+        wcv.wait(lk, [&] { return wq.empty() && !wbusy; });
+    }
+
+    // c's file write settled: true = it was not begun, its bytes are back in c (no file); false = written (c.job
+    // gone). Throws if the write failed.
+    bool job_settle(kept_conv & c) {
+        if (!c.job) {
+            return false;
+        }
+        std::shared_ptr<dir_job> j = c.job;
+        std::unique_lock<std::mutex> lk(wm);
+        if (j->st == 0) {
+            j->st   = 3;
+            c.state = std::move(j->state);
+            for (size_t i = 0; i < c.pts.size() && i < j->pts.size(); ++i) {
+                c.pts[i].bytes = std::move(j->pts[i]);
+            }
+            lk.unlock();
+            c.file.clear();
+            c.disk = 0;
+            c.job.reset();
+            return true;
+        }
+        wcv.wait(lk, [&] { return j->st >= 2; });
+        const bool   ok = j->ok;
+        const double ms = j->ms;
+        lk.unlock();
+        c.job.reset();
+        if (!ok) {
+            throw error("its file could not be written: " + c.file);
+        }
+        say(fmt("maya-nemochonk: slots: wrote a conversation of %zu tokens (%.1f MiB) to its file in %.0f ms (in the "
+                "background)", c.hist.size(), mib(c.disk), ms));
+        return false;
+    }
+
+    // Says how the finished writes went; a failed one's conversation is given up.
+    void reap() {
+        for (size_t i = 0; i < kept.size();) {
+            kept_conv & c = kept[i];
+            if (c.job) {
+                int st;
+                {
+                    std::lock_guard<std::mutex> lk(wm);
+                    st = c.job->st;
+                }
+                if (st == 2) {
+                    try {
+                        job_settle(c);
+                    } catch (const std::exception & e) {
+                        say(std::string("maya-nemochonk: slots: a kept conversation is given up: ") + e.what());
+                        kept_erase(i);
+                        continue;
+                    }
+                }
+            }
+            ++i;
+        }
     }
 
     // Reads a slot file's head into c (history, pictures, the points' positions and lengths, the state's length)
@@ -585,6 +739,11 @@ struct convo::impl {
     void unspill(kept_conv & c) {
         namespace fs = std::filesystem;
         const auto     t0 = std::chrono::steady_clock::now();
+        if (job_settle(c)) {
+            say(fmt("maya-nemochonk: slots: took back a conversation of %zu tokens before its file was written",
+                    c.hist.size()));
+            return;
+        }
         const fs::path p  = fs::u8path(c.file);
         struct remove_at_end {
             const fs::path & p;
@@ -697,6 +856,24 @@ struct convo::impl {
 
     // --- conversations set aside -------------------------------------------------------------------------------
     void kept_erase(size_t i) {
+        if (kept[i].job) {
+            std::shared_ptr<dir_job> j = kept[i].job;
+            std::unique_lock<std::mutex> lk(wm);
+            if (j->st == 0) {
+                j->st = 3;
+                std::vector<uint8_t>().swap(j->state);
+                std::vector<std::vector<uint8_t>>().swap(j->pts);
+            } else {
+                wcv.wait(lk, [&] { return j->st >= 2; });
+            }
+            lk.unlock();
+            kept_b -= std::min(kept_b, kept[i].bytes());
+            kept[i].job.reset();
+            std::error_code ec;
+            std::filesystem::remove(std::filesystem::u8path(kept[i].file), ec);
+            kept.erase(kept.begin() + (ptrdiff_t) i);
+            return;
+        }
         if (!kept[i].file.empty()) {
             std::error_code ec;
             std::filesystem::remove(std::filesystem::u8path(kept[i].file), ec);
@@ -754,6 +931,7 @@ struct convo::impl {
             return;
         }
         kept_conv c;
+        const auto t0 = std::chrono::steady_clock::now();
         try {
             c.hist = live;
             c.pics = filter_pics_before(live_pics, (int64_t) live.size());
@@ -780,9 +958,10 @@ struct convo::impl {
             }
             return;
         }
-        say(fmt("maya-nemochonk: slots: set aside a conversation of %zu tokens (%.1f MiB, %zu restore points%s%s)",
-                c.hist.size(), mib(c.bytes()), c.pts.size(), c.pinned ? ", kept for its next turn" : "",
-                c.file.empty() ? "" : ", in its file"));
+        say(fmt("maya-nemochonk: slots: set aside a conversation of %zu tokens (%.1f MiB, %zu restore points%s%s) in "
+                "%.0f ms", c.hist.size(), mib(c.bytes()), c.pts.size(), c.pinned ? ", kept for its next turn" : "",
+                c.file.empty() ? "" : ", its file written in the background",
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()));
         kept_b += c.bytes();
         kept.push_back(std::move(c));
         kept_limit(kept.size() - 1);
@@ -839,6 +1018,7 @@ struct convo::impl {
         plan_roots.clear();
         plan_prot.clear();
         written_n = 0;
+        reap();
         get_seq();
         for (point & p : pts) {
             p.prot = false;  // (the last prompt's; plan() marks this one's)
@@ -1321,8 +1501,18 @@ struct convo::impl {
                     return;
                 }
                 c.used = ++tick;
-                spill(c);
+                if (spill(c)) {
+                    writer_drain();
+                    try {
+                        job_settle(c);
+                    } catch (const std::exception & e) {
+                        say(std::string("maya-nemochonk: slots: the live conversation could not be written: ") +
+                            e.what());
+                    }
+                }
             }
+            writer_drain();
+            reap();
             return;
         }
         std::vector<kept_conv> all;
@@ -1568,6 +1758,11 @@ convo::~convo() {
         }
     } catch (...) {
     }
+}
+
+void convo::settle() {
+    p_->writer_drain();
+    p_->reap();
 }
 
 const std::vector<int32_t> & convo::live() const {

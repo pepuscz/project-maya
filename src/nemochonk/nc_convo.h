@@ -136,6 +136,10 @@ class convo {
     void live_load();
     void live_save();
 
+    // MAYA_NC_SLOT_DIR: waits until the kept conversations' files are written (they are written off the request
+    // path) and says how it went. For the tests; save() does it itself.
+    void settle();
+
     // For the tests and the log.
     size_t                kept() const;
     uint64_t              kept_bytes() const;
