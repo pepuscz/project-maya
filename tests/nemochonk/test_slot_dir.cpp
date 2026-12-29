@@ -19,6 +19,12 @@ namespace {
 
 int g_fail = 0;
 
+// extra bytes in each sequence state (a large, unaligned state crosses the direct-I/O chunks)
+size_t  g_pad = 0;
+uint8_t pad_byte(int64_t len, size_t i) {
+    return (uint8_t) ((uint64_t) len * 131u + i * 31u + (i >> 12));
+}
+
 void check(bool cond, const char * msg) {
     if (!cond) {
         std::cerr << "FAIL: " << msg << "\n";
@@ -85,13 +91,17 @@ struct mock_backend final : nc::backend {
     bool state_io() const override { return true; }
     void seq_write(int32_t seq, std::vector<uint8_t> & out) const override {
         const int64_t len = seq_len(seq);
-        out.resize(sizeof(int64_t));
+        out.resize(sizeof(int64_t) + g_pad);
         std::memcpy(out.data(), &len, sizeof(int64_t));
+        for (size_t i = 0; i < g_pad; ++i) { out[sizeof(int64_t) + i] = pad_byte(len, i); }
     }
     void seq_read(int32_t seq, const uint8_t * data, size_t n) override {
-        if (n != sizeof(int64_t)) { throw nc::error("bad mock seq state"); }
+        if (n != sizeof(int64_t) + g_pad) { throw nc::error("bad mock seq state"); }
         int64_t len = 0;
         std::memcpy(&len, data, sizeof(int64_t));
+        for (size_t i = 0; i < g_pad; ++i) {
+            if (data[sizeof(int64_t) + i] != pad_byte(len, i)) { throw nc::error("mock seq state bytes differ"); }
+        }
         seqs_[seq] = len;
     }
     void rp_write(int32_t rp, std::vector<uint8_t> & out) const override {
@@ -256,11 +266,35 @@ void test_slot_dir_tail() {
     fs::remove_all(d);
 }
 
+// a state of ~40 MiB (not a multiple of 4 KiB) written and read back whole
+void test_slot_dir_big() {
+    const fs::path d = fs::temp_directory_path() / "nc_test_slot_dir_big";
+    fs::remove_all(d);
+    fs::create_directories(d);
+    g_pad = ((size_t) 40 << 20) + 12345;
+    {
+        mock_backend be;
+        nc::convo    cv(be, opts(d, "k"), [](const std::string &) {});
+        const auto   a = conv(1000, 40), b = conv(2000, 40);
+        run_turn(cv, be, a);
+        run_turn(cv, be, b);
+        check(cv.kept() == 1 && settled_files(cv, d) == 1, "a large state written");
+        check(run_turn(cv, be, more(a, 5)) >= 30, "a large state read back byte for byte");
+        // taken back at once, maybe before its write: from RAM or from the file, the same bytes
+        run_turn(cv, be, more(b, 5));
+        check(run_turn(cv, be, more(more(a, 5), 5)) >= 30, "a large state taken back at once");
+        cv.settle();
+    }
+    g_pad = 0;
+    fs::remove_all(d);
+}
+
 }  // namespace
 
 int main() {
     test_slot_dir();
     test_slot_dir_tail();
+    test_slot_dir_big();
     if (g_fail != 0) {
         std::cerr << g_fail << " check(s) FAILED\n";
         return 1;

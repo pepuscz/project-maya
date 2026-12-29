@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -523,6 +524,43 @@ struct convo::impl {
 
     // Writes j's file: through, then out of the page cache (the cached experts stay where they are). No log here
     // (another thread): reap() says how it went.
+    // Direct I/O (Linux O_DIRECT) through an aligned bounce buffer: a slot file never passes the page cache, so
+    // writing or reading one evicts none of the cached experts (a buffered 150-400 MiB write did). Elsewhere, or
+    // where the file system refuses it, plain I/O.
+    static constexpr size_t DIO_ALIGN = 4096;
+    static constexpr size_t DIO_CHUNK = (size_t) 16 << 20;
+
+    struct dio_buf {
+        uint8_t * p = nullptr;
+        dio_buf() {
+            void * q = nullptr;
+            if (::posix_memalign(&q, DIO_ALIGN, DIO_CHUNK) == 0) {
+                p = (uint8_t *) q;
+            }
+        }
+        ~dio_buf() { std::free(p); }
+        dio_buf(const dio_buf &)             = delete;
+        dio_buf & operator=(const dio_buf &) = delete;
+    };
+
+    static bool pwrite_all(int fd, const uint8_t * b, size_t n, uint64_t off) {
+        while (n > 0) {
+            const ssize_t w = ::pwrite(fd, b, std::min<size_t>(n, (size_t) 1 << 30), (off_t) off);
+            if (w < 0 && errno == EINTR) {
+                continue;
+            }
+            if (w <= 0) {
+                return false;
+            }
+            b += w;
+            n -= (size_t) w;
+            off += (uint64_t) w;
+        }
+        return true;
+    }
+
+    // Writes j's file: direct (aligned part) + buffered (the last < 4 KiB), synced, then the little that was cached
+    // dropped. No log here (another thread): reap() says how it went.
     static bool write_file(const dir_job & j) {
         namespace fs = std::filesystem;
         std::error_code ec;
@@ -531,21 +569,45 @@ struct convo::impl {
         tmp += ".tmp";
         const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
         bool      ok = fd >= 0;
+        int       fdd = -1;
+        dio_buf   buf;
+#if defined(__linux__)
+        if (ok && buf.p) {
+            fdd = ::open(tmp.c_str(), O_WRONLY | O_CLOEXEC | O_DIRECT);
+        }
+#endif
+        uint64_t off  = 0;   // file offset of buf[0]
+        size_t   fill = 0;
         const auto put = [&](const uint8_t * b, size_t n) {
+            if (fdd < 0) {
+                ok = ok && pwrite_all(fd, b, n, off);
+                off += n;
+                return;
+            }
             while (ok && n > 0) {
-                const ssize_t w = ::write(fd, b, std::min<size_t>(n, (size_t) 1 << 30));
-                if (w < 0 && errno == EINTR) {
-                    continue;
+                const size_t c = std::min(n, DIO_CHUNK - fill);
+                std::memcpy(buf.p + fill, b, c);
+                fill += c;
+                b += c;
+                n -= c;
+                if (fill == DIO_CHUNK) {
+                    ok   = pwrite_all(fdd, buf.p, fill, off);
+                    off += fill;
+                    fill = 0;
                 }
-                ok = w > 0;
-                b += ok ? w : 0;
-                n -= ok ? (size_t) w : 0;
             }
         };
         put(j.head.data(), j.head.size());
         put(j.state.data(), j.state.size());
         for (const std::vector<uint8_t> & b : j.pts) {
             put(b.data(), b.size());
+        }
+        if (ok && fdd >= 0 && fill > 0) {
+            const size_t a = fill & ~(DIO_ALIGN - 1);
+            ok = (a == 0 || pwrite_all(fdd, buf.p, a, off)) && pwrite_all(fd, buf.p + a, fill - a, off + a);
+        }
+        if (fdd >= 0) {
+            ::close(fdd);
         }
         if (fd >= 0) {
 #if defined(__linux__)
@@ -565,6 +627,81 @@ struct convo::impl {
             fs::remove(tmp, ec2);
         }
         return ok;
+    }
+
+    // Reads [off, off + total of dst) of the file at path into the dst pieces in order: direct where it can.
+    static bool read_into(const std::string & path, uint64_t off, const std::vector<std::pair<uint8_t *, size_t>> & dst) {
+        uint64_t total = 0;
+        for (const auto & d : dst) {
+            total += d.second;
+        }
+        size_t   di = 0, dpos = 0;
+        const auto take = [&](const uint8_t * b, size_t n) {  // hands n bytes on to the pieces
+            while (n > 0 && di < dst.size()) {
+                const size_t c = std::min(n, dst[di].second - dpos);
+                std::memcpy(dst[di].first + dpos, b, c);
+                b += c;
+                n -= c;
+                dpos += c;
+                if (dpos == dst[di].second) {
+                    ++di;
+                    dpos = 0;
+                }
+            }
+        };
+        while (di < dst.size() && dst[di].second == 0) {
+            ++di;
+        }
+        dio_buf buf;
+        int     fd = -1;
+#if defined(__linux__)
+        if (buf.p) {
+            fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+        }
+#endif
+        if (fd < 0) {  // plain reads
+            fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd < 0) {
+                return false;
+            }
+            std::vector<uint8_t> tmpb(std::min<uint64_t>(total, DIO_CHUNK));
+            uint64_t at = off, left = total;
+            while (left > 0) {
+                const ssize_t r = ::pread(fd, tmpb.data(), (size_t) std::min<uint64_t>(left, tmpb.size()), (off_t) at);
+                if (r < 0 && errno == EINTR) {
+                    continue;
+                }
+                if (r <= 0) {
+                    ::close(fd);
+                    return false;
+                }
+                take(tmpb.data(), (size_t) r);
+                at += (uint64_t) r;
+                left -= (uint64_t) r;
+            }
+            ::close(fd);
+            return true;
+        }
+        uint64_t at   = off & ~(uint64_t) (DIO_ALIGN - 1);
+        size_t   skip = (size_t) (off - at);
+        uint64_t left = total;
+        while (left > 0) {
+            const ssize_t r = ::pread(fd, buf.p, DIO_CHUNK, (off_t) at);
+            if (r < 0 && errno == EINTR) {
+                continue;
+            }
+            if (r <= 0 || (size_t) r <= skip) {
+                ::close(fd);
+                return false;
+            }
+            const size_t n = (size_t) std::min<uint64_t>(left, (uint64_t) r - skip);
+            take(buf.p + skip, n);
+            left -= n;
+            at += (uint64_t) r;
+            skip = 0;
+        }
+        ::close(fd);
+        return true;
     }
 
     void writer_loop() {
@@ -766,17 +903,18 @@ struct convo::impl {
         if (d.hist != c.hist) {
             throw error("its file holds another conversation");
         }
+        const uint64_t body_at = (uint64_t) f.tellg();
+        f.close();
         c.state.resize((size_t) d.state_len);
-        f.read((char *) c.state.data(), (std::streamsize) c.state.size());
         c.pts = std::move(d.pts);
+        std::vector<std::pair<uint8_t *, size_t>> dst{ { c.state.data(), c.state.size() } };
         for (kept_point & k : c.pts) {
             k.bytes.resize((size_t) k.len);
-            f.read((char *) k.bytes.data(), (std::streamsize) k.bytes.size());
+            dst.emplace_back(k.bytes.data(), k.bytes.size());
         }
-        if (!f) {
+        if (!read_into(c.file, body_at, dst)) {
             throw error("its file could not be read: " + c.file);
         }
-        f.close();
 #if defined(__linux__)
         if (const int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC); fd >= 0) {  // (out of the page cache, as written)
             ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
