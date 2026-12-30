@@ -1228,8 +1228,24 @@ int run(int argc, char ** argv) {
             so.keep_dir       = dir_env;
             so.keep_dir_bytes = (uint64_t) dir_mib << 20;
         }
-        so.keep_key = strf("maya-nemochonk %s|%s|%s|kv %s", nc::engine_version(), a.model.c_str(),
+        // MAYA_NC_SLOT_EVICT=cost: over the cap or the bytes, give up the kept conversation that is the cheapest to
+        // read again for its age (GreedyDual-Size on its length), not the least recently used (lru, the default)
+        if (const char * ev = std::getenv("MAYA_NC_SLOT_EVICT"); ev && *ev) {
+            const std::string e(ev);
+            if (e == "cost") {
+                so.keep_evict_cost = true;
+            } else if (e != "lru") {
+                throw std::runtime_error("MAYA_NC_SLOT_EVICT must be lru or cost, not " + e);
+            }
+        }
+        // MAYA_NC_SLOT_ENGINE=VERSION: the kept conversations' key's engine version (default this build's), so a new
+        // build of the same state format keeps the conversations an older one kept - the caller vouches for the format
+        const char * sv = std::getenv("MAYA_NC_SLOT_ENGINE");
+        so.keep_key = strf("maya-nemochonk %s|%s|%s|kv %s", (sv && *sv) ? sv : nc::engine_version(), a.model.c_str(),
                            hp.arch.c_str(), bi.kv_type.c_str());
+        if (sv && *sv) {
+            say(strf("maya-nemochonk: env MAYA_NC_SLOT_ENGINE=%s: kept conversations carry that engine version", sv));
+        }
     }
     if (const char * lf = std::getenv("MAYA_NC_LIVE_FILE"); lf && *lf) {
         so.live_file = lf;
@@ -1276,6 +1292,10 @@ int run(int argc, char ** argv) {
         if (dir_env && *dir_env) {
             say(strf("maya-nemochonk: env MAYA_NC_SLOT_DIR=%s MAYA_NC_SLOT_DIR_MIB=%lld: kept conversations as files "
                      "there, none in RAM", dir_env, (long long) dir_mib));
+        }
+        if (so.keep_evict_cost) {
+            say("maya-nemochonk: env MAYA_NC_SLOT_EVICT=cost: the kept conversation the cheapest to read again for its "
+                "age is given up first");
         }
     }
     try {

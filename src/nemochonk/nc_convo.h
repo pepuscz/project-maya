@@ -52,6 +52,8 @@ struct convo_options {
     std::string dir;                      // MAYA_NC_SLOT_DIR: each kept conversation in its own file there, none in
                                           // RAM; they stay across starts ("" : RAM and `file`)
     uint64_t dir_bytes     = UINT64_MAX;  // what those files may hold together
+    bool     evict_cost    = false;       // MAYA_NC_SLOT_EVICT=cost: give up the cheapest to read again for its age
+                                          // (GreedyDual-Size on the length) instead of the least recently used
     uint64_t dir_floor     = 8ull << 30;  // the free space a write must leave on that drive
     std::string live_file;                // MAYA_NC_LIVE_FILE: the live conversation alone, streamed ("" : none)
     std::string live_key;                 // the identity that file must carry

@@ -289,12 +289,43 @@ void test_slot_dir_big() {
     fs::remove_all(d);
 }
 
+// MAYA_NC_SLOT_EVICT=cost: a long conversation outlives short ones that came after it (LRU would give it up first),
+// until the floor its evictions raise passes its length
+void test_slot_dir_evict_cost() {
+    const fs::path d = fs::temp_directory_path() / "nc_test_slot_dir_evict";
+    for (int mode = 0; mode < 2; ++mode) {
+        fs::remove_all(d);
+        fs::create_directories(d);
+        nc::convo_options o = opts(d, "k");
+        o.keep_max   = 2;
+        o.evict_cost = mode == 1;
+        mock_backend be;
+        nc::convo    cv(be, o, [](const std::string & m) { if (std::getenv("NCDBG")) std::cerr << m << "\n"; });
+        const auto   a = conv(1000, 300);
+        run_turn(cv, be, a);
+        for (int k = 0; k < 4; ++k) { run_turn(cv, be, conv(3000 + 100 * k, 40)); }   // four short ones after it
+        check(cv.kept() == 2, "the cap holds");
+        const int64_t back = run_turn(cv, be, more(a, 5));
+        std::cerr << (mode ? "cost" : "lru") << ": the long one back with " << back << " reused\n";
+        if (mode == 1) {
+            check(back >= 290, "cost: the long conversation is still kept after four short ones");
+        } else {
+            check(back == 0, "lru: the long conversation was given up first");
+        }
+        check(settled_files(cv, d) == cv.kept(), "files follow the kept list");
+        for (int k = 0; k < 12; ++k) { run_turn(cv, be, conv(5000 + 100 * k, 40)); }   // its credit runs out
+        check(run_turn(cv, be, more(more(a, 5), 3)) == 0, "cost: a long one not used again is given up in the end");
+    }
+    fs::remove_all(d);
+}
+
 }  // namespace
 
 int main() {
     test_slot_dir();
     test_slot_dir_tail();
     test_slot_dir_big();
+    test_slot_dir_evict_cost();
     if (g_fail != 0) {
         std::cerr << g_fail << " check(s) FAILED\n";
         return 1;

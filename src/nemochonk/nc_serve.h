@@ -123,6 +123,7 @@ struct serve_options {
     uint64_t             keep_file_bytes = UINT64_MAX;  // the most that file may hold
     std::string          keep_dir;               // MAYA_NC_SLOT_DIR: kept conversations as files there ("": in RAM)
     uint64_t             keep_dir_bytes = UINT64_MAX;   // what those files may hold together
+    bool                 keep_evict_cost = false;  // MAYA_NC_SLOT_EVICT=cost (convo_options::evict_cost)
     std::string          live_file;              // MAYA_NC_LIVE_FILE: the live conversation alone across starts
     std::string          live_key;               // the identity that file must carry
     bool                 no_reuse       = false;  // every prompt is read from 0 (MAYA_NC_NO_REUSE: cold measurements;

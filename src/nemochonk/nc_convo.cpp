@@ -177,6 +177,7 @@ struct convo::impl {
         std::vector<uint8_t>      state;
         std::vector<kept_point>   pts;
         uint64_t                  used   = 0;
+        double                    gd     = 0;      // MAYA_NC_SLOT_EVICT=cost: its credit (the floor when used + its length)
         bool                      pinned = false;
         std::string               file;            // MAYA_NC_SLOT_DIR: its file (state and points there, not in RAM)
         uint64_t                  disk      = 0;   // that file's length
@@ -216,6 +217,9 @@ struct convo::impl {
 
     std::vector<kept_conv> kept;
     uint64_t               kept_b = 0;   // what they hold: in RAM, or in their files with MAYA_NC_SLOT_DIR
+    // MAYA_NC_SLOT_EVICT=cost (GreedyDual-Size): a kept conversation's credit is this floor when it was last used plus
+    // its length (what reading it again costs); the lowest credit is given up first and its credit becomes the floor
+    double                 gd_floor = 0;
     uint32_t               dir_serial = 0;
     // the writer thread (MAYA_NC_SLOT_DIR): files are written off the request path
     std::mutex                           wm;
@@ -981,6 +985,7 @@ struct convo::impl {
         std::sort(got.begin(), got.end(), [](const kept_conv & a, const kept_conv & b) { return a.stamp < b.stamp; });
         for (kept_conv & c : got) {
             c.used   = ++tick;
+            c.gd  = gd_floor + (double) c.hist.size();
             c.pinned = false;
             kept_b += c.bytes();
             kept.push_back(std::move(c));
@@ -1036,13 +1041,20 @@ struct convo::impl {
             if (!too_many && !too_big) {
                 return;
             }
+            // the victim: the least recently used, or (MAYA_NC_SLOT_EVICT=cost) the lowest credit, the older first
+            auto before = [&](size_t a, size_t b) {
+                if (o.evict_cost && kept[a].gd != kept[b].gd) {
+                    return kept[a].gd < kept[b].gd;
+                }
+                return kept[a].used < kept[b].used;
+            };
             size_t lru = SIZE_MAX;
             for (int pass = 0; pass < 2 && lru == SIZE_MAX; ++pass) {
                 for (size_t i = 0; i < kept.size(); ++i) {
                     if (i == newest || (pass == 0 && kept[i].pinned)) {
                         continue;
                     }
-                    if (lru == SIZE_MAX || kept[i].used < kept[lru].used) {
+                    if (lru == SIZE_MAX || before(i, lru)) {
                         lru = i;
                     }
                 }
@@ -1053,11 +1065,18 @@ struct convo::impl {
                 }
                 return;
             }
-            say(fmt("maya-nemochonk: slots: gave up a kept conversation of %zu tokens (%.1f MiB; the least recently "
-                    "used)", kept[lru].hist.size(), mib(kept[lru].bytes())));
+            say(fmt("maya-nemochonk: slots: gave up a kept conversation of %zu tokens (%.1f MiB; %s)",
+                    kept[lru].hist.size(), mib(kept[lru].bytes()),
+                    o.evict_cost ? "the cheapest to read again for its age" : "the least recently used"));
+            if (o.evict_cost) {
+                gd_floor = std::max(gd_floor, kept[lru].gd);
+            }
             kept_erase(lru);
             if (newest != SIZE_MAX && lru < newest) {
                 --newest;
+            }
+            if (o.evict_cost && newest < kept.size()) {   // (the one coming in is credited from the raised floor)
+                kept[newest].gd = std::max(kept[newest].gd, gd_floor + (double) kept[newest].hist.size());
             }
         }
     }
@@ -1089,6 +1108,7 @@ struct convo::impl {
             return;
         }
         c.used   = ++tick;
+        c.gd  = gd_floor + (double) c.hist.size();
         c.pinned = pinned;
         if (!o.dir.empty() && !spill(c)) {
             if (move) {
@@ -1639,6 +1659,7 @@ struct convo::impl {
                     return;
                 }
                 c.used = ++tick;
+                c.gd = gd_floor + (double) c.hist.size();
                 if (spill(c)) {
                     writer_drain();
                     try {
@@ -1667,6 +1688,7 @@ struct convo::impl {
                     c.pts.push_back(std::move(k));
                 }
                 c.used   = ++tick;
+                c.gd  = gd_floor + (double) c.hist.size();
                 c.pinned = pinned;  // (PAUSE keep's pin, as the record says; a reader ignores it)
                 all.push_back(std::move(c));
             } catch (const std::exception & e) {
