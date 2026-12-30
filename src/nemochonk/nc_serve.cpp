@@ -33,6 +33,12 @@
 #include <utility>
 #include <vector>
 
+#ifdef __linux__
+#include <dirent.h>
+#include <sys/prctl.h>
+#include <unistd.h>
+#endif
+
 #ifndef NC_VERSION
 #define NC_VERSION "0.1.0-dev"
 #endif
@@ -1508,11 +1514,68 @@ struct serve_session::impl {
         }
     }
 
+    // MAYA_NC_HANG_DUMP_S: every thread's stack (gdb attached from a child, then /proc's view of each thread), to a
+    // file in opt.hang_dump_dir or to the log.  Linux only; a failure is said and the session goes on.
+    void dump_stacks(int64_t req, double quiet_s, const char * why) {
+#ifdef __linux__
+        const long long stamp = (long long) std::chrono::duration_cast<std::chrono::seconds>(
+                                    std::chrono::system_clock::now().time_since_epoch()).count();
+        std::string file;
+        if (!opt.hang_dump_dir.empty()) {
+            file = opt.hang_dump_dir + strf("/nc-hang-%lld-req%lld-%s.txt", stamp, (long long) req, why);
+        }
+        std::fprintf(stderr, "maya-nemochonk: the watchdog: request %lld made no progress for %.1f s - every thread's "
+                             "stack to %s (MAYA_NC_HANG_DUMP_S)\n", (long long) req, quiet_s,
+                     file.empty() ? "the log" : file.c_str());
+        std::fflush(nullptr);
+        prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);   // (Yama ptrace_scope 1: let the child gdb attach)
+        const std::string dst = file.empty() ? std::string(" 1>&2") : " >> '" + file + "'";
+        const std::string cmd = strf("timeout 180 gdb -batch -nx -p %d -ex 'set pagination off' "
+                                     "-ex 'info threads' -ex 'thread apply all bt' </dev/null 2>&1", (int) getpid()) +
+                                dst;
+        const int rc = std::system(cmd.c_str());
+        std::string procs = strf("--- /proc/%d/task: tid state wchan comm (gdb exit %d)\n", (int) getpid(), rc);
+        if (DIR * d = opendir("/proc/self/task")) {
+            while (dirent * e = readdir(d)) {
+                if (e->d_name[0] == '.') { continue; }
+                auto slurp = [&](const char * leaf) {
+                    std::string v;
+                    if (FILE * f = std::fopen(strf("/proc/self/task/%s/%s", e->d_name, leaf).c_str(), "r")) {
+                        char b[256];
+                        const size_t n = std::fread(b, 1, sizeof(b) - 1, f);
+                        b[n] = 0;
+                        v = b;
+                        std::fclose(f);
+                    }
+                    while (!v.empty() && (v.back() == '\n' || v.back() == ' ')) { v.pop_back(); }
+                    return v;
+                };
+                const std::string st = slurp("stat");
+                const size_t      rp = st.rfind(')');
+                const char        state = (rp != std::string::npos && rp + 2 < st.size()) ? st[rp + 2] : '?';
+                procs += strf("%s %c %s %s\n", e->d_name, state, slurp("wchan").c_str(), slurp("comm").c_str());
+            }
+            closedir(d);
+        }
+        if (file.empty()) {
+            std::fputs(procs.c_str(), stderr);
+        } else if (FILE * f = std::fopen(file.c_str(), "a")) {
+            std::fputs(procs.c_str(), f);
+            std::fclose(f);
+        }
+        std::fflush(nullptr);
+#else
+        (void) req; (void) quiet_s; (void) why;
+#endif
+    }
+
     // The watchdog's thread: a request with no progress for opt.watchdog_s is a hang (issue #29).
     void watchdog_main() {
         const int64_t                limit = (int64_t) (opt.watchdog_s * 1e9);
+        const int64_t                dump  = opt.hang_dump_s > 0.0 ? (int64_t) (opt.hang_dump_s * 1e9) : INT64_MAX;
         const auto                   nap   = std::chrono::nanoseconds(std::max<int64_t>(1000000, std::min<int64_t>(
-                                                 limit / 8, INT64_C(1000000000))));
+                                                 std::min(limit, dump) / 8, INT64_C(1000000000))));
+        int64_t                      dumped = -1;   // the request whose stacks were written (MAYA_NC_HANG_DUMP_S)
         std::unique_lock<std::mutex> lk(wd_m);
         while (!wd_stop) {
             wd_cv.wait_for(lk, nap);
@@ -1521,8 +1584,20 @@ struct serve_session::impl {
                 continue;
             }
             const int64_t quiet = now_ns() - wd_last.load();
+            if (quiet >= dump && dumped != r) {
+                dumped = r;
+                lk.unlock();
+                dump_stacks(r, (double) quiet / 1e9, "quiet");
+                lk.lock();
+                continue;
+            }
             if (quiet < limit) {
                 continue;
+            }
+            if (dump != INT64_MAX && !opt.on_hang) {   // (the last look before the engine ends)
+                lk.unlock();
+                dump_stacks(r, (double) quiet / 1e9, "exit");
+                lk.lock();
             }
             const std::string line = strf("maya-nemochonk: the watchdog: request %lld made no progress for %.1f s "
                                           "(a hang, issue #29) - the engine ends (exit 4)", (long long) r,

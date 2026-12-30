@@ -139,6 +139,11 @@ struct serve_options {
     // ends with exit code 4. 0: off. on_hang (tests): called with that line instead, and the session goes on.
     double                                   watchdog_s = 0.0;
     std::function<void(const std::string &)> on_hang;
+    // MAYA_NC_HANG_DUMP_S=N: a request with no progress for N s (once a request, and again before the watchdog ends
+    // the engine) has every thread's stack written (gdb -batch, then /proc's wchan of each thread) to a file in
+    // MAYA_NC_HANG_DUMP_DIR (default: the log); 0: off.  Evidence for a hang that leaves no fault behind.
+    double                                   hang_dump_s = 0.0;
+    std::string                              hang_dump_dir;
     // Drafting (8; nc_draft.h): the sources this start chose (INFO mtp=, lookup=; `spec` above names them) and the
     // settings a request starts from. A request's keys change the settings and can turn a source off, never on.
     draft_params         draft;

@@ -1261,6 +1261,14 @@ int run(int argc, char ** argv) {
     so.ablate_loaded = ablate_loaded;
     so.ablate_default = a.ablate_default;
     so.watchdog_s = (double) watchdog;
+    // MAYA_NC_HANG_DUMP_S=N (0: off): a request quiet for N s has every thread's stack written, to a file in
+    // MAYA_NC_HANG_DUMP_DIR (default: the log) - and again before the watchdog ends the engine
+    so.hang_dump_s = (double) env_i64("MAYA_NC_HANG_DUMP_S", 0, 7 * 86400, 0);
+    if (const char * hd = std::getenv("MAYA_NC_HANG_DUMP_DIR"); hd && *hd) { so.hang_dump_dir = hd; }
+    if (so.hang_dump_s > 0.0) {
+        say(strf("maya-nemochonk: env MAYA_NC_HANG_DUMP_S=%g: a request quiet that long has its threads' stacks written "
+                 "to %s", so.hang_dump_s, so.hang_dump_dir.empty() ? "the log" : so.hang_dump_dir.c_str()));
+    }
     for (size_t i = 0; i < vf.tokens.size(); ++i) {
         if (vf.tokens[i] == "[INST]") { so.turn_id = (int32_t) i; break; }
     }
